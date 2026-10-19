@@ -733,6 +733,10 @@ class Bend(Base_Bend):
         Di        : pint Quantity or float (m if float).  Pipe inner diameter.
         ang_deg   : float.  Bend angle [degrees].
         bend_dias : float.  Bend radius as a multiple of Di.
+        roughness : pint Quantity or float (m if float).  Wall roughness
+                    for the K correlation.  Default 0.0 (smooth).
+        method    : str.  fluids.fittings.bend_rounded method.  Default
+                    'Rennels'.
     """
 
     def dP_dT(self, fs, mu=None):
@@ -768,6 +772,8 @@ class Bend(Base_Bend):
             bend_diameters=self.bend_dias,
             angle=self.ang_deg,
             Re=Re,
+            roughness=self.roughness_si,
+            method=self.method,
         )
 
         compressible_K(fs, K)
@@ -836,6 +842,7 @@ class Bend(Base_Bend):
             K = fluids.fittings.bend_rounded(
                 Di=Di, bend_diameters=self.bend_dias,
                 angle=self.ang_deg, Re=Re,
+                roughness=self.roughness_si, method=self.method,
             )
 
             def forward_at_mdot(mdot_trial, K=K):

@@ -842,13 +842,24 @@ class Base_Bend:
         bend_dias : float.  Bend centerline radius expressed as a multiple of
                     the pipe inner diameter (e.g. 1.5 for a standard long-
                     radius elbow: R_bend = 1.5 * Di).  Must be positive.
+        roughness : pint Quantity or float (m if float).  Absolute wall
+                    roughness passed to the K-factor correlation.  Default
+                    0.0 (hydraulically smooth).  Rennels' correlation adds a
+                    roughness-dependent friction term, so a steel bend has a
+                    noticeably higher K than a smooth one.
+        method    : str.  K-factor correlation passed to
+                    fluids.fittings.bend_rounded: 'Rennels' (default),
+                    'Crane', 'Miller', 'Ito', or 'Swamee'.
     """
 
-    def __init__(self, Di, ang_deg, bend_dias, name=None):
-        self.name      = name
-        self.Di_si     = _to_si(Di, "m")
-        self.ang_deg   = float(ang_deg)
-        self.bend_dias = float(bend_dias)
+    def __init__(self, Di, ang_deg, bend_dias, name=None, roughness=0.0,
+                 method="Rennels"):
+        self.name         = name
+        self.Di_si        = _to_si(Di, "m")
+        self.ang_deg      = float(ang_deg)
+        self.bend_dias    = float(bend_dias)
+        self.roughness_si = _to_si(roughness, "m")
+        self.method       = str(method)
 
         if self.Di_si is None or self.Di_si <= 0.0:
             raise ValueError(
@@ -861,6 +872,10 @@ class Base_Bend:
         if self.bend_dias <= 0.0:
             raise ValueError(
                 f"{self.__class__.__name__}: bend_dias must be positive."
+            )
+        if self.roughness_si is None or self.roughness_si < 0.0:
+            raise ValueError(
+                f"{self.__class__.__name__}: roughness must be >= 0."
             )
 
     def __repr__(self):
@@ -887,6 +902,8 @@ class Base_Bend:
             "Di_m":      float(self.Di_si),
             "ang_deg":   float(self.ang_deg),
             "bend_dias": float(self.bend_dias),
+            "roughness_m": float(self.roughness_si),
+            "method":    self.method,
         }
 
     @classmethod
@@ -901,6 +918,8 @@ class Base_Bend:
             ang_deg=payload["ang_deg"],
             bend_dias=payload["bend_dias"],
             name=payload.get("name"),
+            roughness=payload.get("roughness_m", 0.0),
+            method=payload.get("method", "Rennels"),
         )
 
 
@@ -1383,6 +1402,15 @@ class Base_Orifice:
             warnings.warn(
                 f"{self.__class__.__name__}: beta={self.beta:.4f} is outside "
                 f"the ISO 5167-2 / RHG correlation range [0.10, 0.75].  "
+                f"Discharge coefficient accuracy may be reduced.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if not 0.050 <= self.Di_si <= 1.0 or self.Do_si < 0.0125:
+            warnings.warn(
+                f"{self.__class__.__name__}: Di={self.Di_si*1000:.1f} mm / "
+                f"Do={self.Do_si*1000:.1f} mm is outside the ISO 5167-2 / RHG "
+                f"correlation range (50 mm <= Di <= 1000 mm, Do >= 12.5 mm).  "
                 f"Discharge coefficient accuracy may be reduced.",
                 UserWarning,
                 stacklevel=2,

@@ -347,7 +347,7 @@ callers who need to mix in custom subclasses.
   `_csv_path` attribute set by `from_csv()`.  `from_csv()` also accepts
   `downsample` (bool or float — max step [m]) and `elev_tol` (float [m]) to
   pass through to `downsample_profile()` before constructing the segment.
-- `Base_Bend`: `Di_m`, `ang_deg`, `bend_dias`, `name`.
+- `Base_Bend`: `Di_m`, `ang_deg`, `bend_dias`, `name`, `roughness_m` (optional, default 0.0), `method` (optional, default `"Rennels"`).
 - `Base_Valve` / `Base_CheckValve`: `Di_m`, `K`, `name`.  The K-factor is
   the resolved Crane value; the original valve "type" (globe/gate/...)
   is not preserved at the Network level.

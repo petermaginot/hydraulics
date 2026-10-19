@@ -118,7 +118,7 @@ def _safe_csv_name(name, used_lower):
 
 
 # Standard gravity, used for hydrostatic elevation contributions.
-_G = 9.8066   # m/s^2
+_G = 9.80665   # m/s^2, standard gravity
 
 # Below this absolute flow rate (m^3/s), friction is linearized through zero
 # to avoid the friction_factor(Re=0) singularity and to keep the residual

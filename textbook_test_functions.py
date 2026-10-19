@@ -398,7 +398,375 @@ def test_deNevers6_4():
     print( ureg.Quantity(dP, "Pa").to("psi"))
     print('Textbook solution dP = 484 psi')
 
-def test_Crane_air_line():
+# ---------------------------------------------------------------------------
+# Crane TP-410 Chapter 4 incompressible examples
+# ---------------------------------------------------------------------------
+# Fluid properties are the values printed in each textbook solution so that the
+# comparison isolates the hydraulics.  Valve K factors come from the Crane
+# correlations in fluids.fittings (which compute f_T from Colebrook for clean
+# steel, so they differ slightly from Crane's tabulated f_T); true radiused
+# bends use the repo's Bend class (Rennels correlation, Re-dependent); threaded
+# standard elbows use Valve(K=30*f_T) since Bend cannot represent them.
+
+G_SI = 9.80665  # m/s^2
+
+def _chain_dP(components, fluid, flow_rate):
+    """Sum component dP [Pa] along a series chain, printing each contribution."""
+    total = 0.0
+    for c in components:
+        dP = c.dP(fluid, flow_rate)
+        total += dP
+        label = c.name if getattr(c, "name", None) else type(c).__name__
+        print(f'    {label:<28s} dP = {ureg.Quantity(dP, "Pa").to("psi"):.4f~P}')
+    return total
+
+def _crane_ball_valve_K(d1, d2, theta_in_deg, theta_out_deg, fT):
+    #Crane TP-410 p. A-28 Formula 5, expanded for unequal inlet/outlet cone angles as shown in
+    #Example 4-6 step 3. fluids.fittings.K_ball_valve_Crane only accepts a single angle.
+    #K2 = [K1 + 0.8 sin(theta_in/2)(1-beta^2) + 2.6 sin(theta_out/2)(1-beta^2)^2] / beta^4, K1 = 3 f_T
+    beta = d1 / d2
+    K1 = 3.0 * fT
+    return (K1
+            + 0.8 * math.sin(math.radians(theta_in_deg / 2)) * (1 - beta**2)
+            + 2.6 * math.sin(math.radians(theta_out_deg / 2)) * (1 - beta**2)**2) / beta**4
+
+def _crane_4_6_system(fluid):
+    #Shared system for Crane examples 4-6 and 4-7: tank with 22 ft average head discharging to atmosphere through
+    #a flush sharp-edged entrance, 200 ft of 3" Sch 40 pipe, a 3" flanged reduced-port ball valve (2-3/8" seat,
+    #16 deg conical inlet, 30 deg conical outlet), and six 3" standard 90 deg threaded elbows.
+    #Solved as a two-node network with fixed pressures at the tank bottom and the discharge.
+    from network import Network
+    from incompressible import Line_Segment, Valve
+    from fluids.fittings import ft_Crane
+
+    ID = ureg.Quantity(3.068, "inch")
+    D_si = ID.to("m").magnitude
+    roughness = ureg.Quantity(0.00015, "ft")
+    fT = ft_Crane(D_si)
+
+    K_ball = _crane_ball_valve_K(2.375, 3.068, 16.0, 30.0, fT)
+    K_elbow = 30.0 * fT
+    print(f'  f_T = {fT:.4f} (textbook 0.018), K ball valve = {K_ball:.3f} (textbook 0.58), '
+          f'K elbow = {K_elbow:.3f} (textbook 0.54)')
+
+    components = [Valve(ID, K=0.5, name='entrance (sharp, flush)'),
+                  Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(200, "ft"),
+                               elevation_change=0.0, name='200 ft 3" pipe'),
+                  Valve(ID, K=K_ball, name='reduced port ball valve')]
+    components += [Valve(ID, K=K_elbow, name=f'threaded elbow {i+1}') for i in range(6)]
+    components.append(Valve(ID, K=1.0, name='exit'))
+
+    P_atm = ureg.Quantity(14.696, "psi").to("Pa").magnitude
+    P_tank = P_atm + fluid.density_si * G_SI * ureg.Quantity(22, "ft").to("m").magnitude
+
+    #Since this one is being solved implicitly, we can use the Network function of this package to solve for the flow rate that gives the known pressure drop (22 ft head)
+    net = Network()
+    net.add_node("tank", P=P_tank)
+    net.add_node("atmosphere", P=P_atm)
+    net.add_edge("line", "tank", "atmosphere", components)
+    result = net.solve_for_flow_rate(fluid, inlet="tank", outlet="atmosphere",
+                                     P_inlet=P_tank, P_outlet=P_atm)
+
+    Q = result["Q_ext_m3s"]["tank"]
+    v = Q / (math.pi * D_si**2 / 4)
+    Re = fluid.density_si * v * D_si / fluid.viscosity_si
+    print(f'  Re = {Re:.4g}')
+    print(f'  v = {ureg.Quantity(v, "m/s").to("ft/s"):.3f~P}, Q = {ureg.Quantity(Q, "m^3/s").to("gal/min"):.1f~P}')
+
+def test_Crane_4_6():
+    #Crane TP-410 example 4-6 (page 4-3): water at 60 F discharges from a tank with 22 ft average head to atmosphere
+    #through the system described in _crane_4_6_system. Find velocity in the pipe and discharge rate in gpm.
+    #Textbook uses fixed turbulent f = 0.018 for the pipe; the repo computes f from Colebrook at the solved Re.
+    from incompressible import Incompressible_Fluid
+    water = Incompressible_Fluid(density=ureg.Quantity(62.371, "lb/ft^3"), viscosity=ureg.Quantity(1.1, "cP"))
+    _crane_4_6_system(water)
+    print('Textbook solution: v = 8.5 ft/s, Q = 196 gpm')
+
+def test_Crane_4_7():
+    #Crane TP-410 example 4-7 (page 4-4): S.A.E. 10 lube oil at 60 F flows through the system of example 4-6 at the
+    #same 22 ft head. Find velocity and flow rate in gpm. Flow is laminar (Re ~ 1040), f = 64/Re for the pipe.
+    #Fitting K values are held at their turbulent values, as in the textbook.
+    from incompressible import Incompressible_Fluid
+    oil = Incompressible_Fluid(density=ureg.Quantity(54.64, "lb/ft^3"), viscosity=ureg.Quantity(100, "cP"))
+    _crane_4_6_system(oil)
+    print('Textbook solution: v = 5.13 ft/s, Q = 118 gpm (Re = 1040)')
+
+def test_Crane_4_8():
+    #Crane TP-410 example 4-8 (page 4-4): S.A.E. 70 lube oil at 100 F flows at 600 barrels/hour through 200 ft of
+    #8" Sch 40 pipe containing an 8" conventional globe valve with full area seat. Find the pressure drop.
+    from incompressible import Incompressible_Fluid, Line_Segment, Valve
+    from fluids.fittings import K_globe_valve_Crane
+
+    oil = Incompressible_Fluid(density=ureg.Quantity(56.1, "lb/ft^3"), viscosity=ureg.Quantity(470, "cP"))
+    ID = ureg.Quantity(7.981, "inch")
+    D_si = ID.to("m").magnitude
+    flow_rate = ureg.Quantity(600, "oil_bbl/hr")
+
+    K_globe = K_globe_valve_Crane(D_si, D_si)
+    print(f'  K globe valve = {K_globe:.3f} (textbook 4.76)')
+
+    components = [Line_Segment(roughness=ureg.Quantity(0.00015, "ft"), id_val=ID, length=ureg.Quantity(200, "ft"),
+                               elevation_change=0.0, name='200 ft 8" pipe'),
+                  Valve(ID, K=K_globe, name='globe valve')]
+    Q = flow_rate.to("m^3/s").magnitude
+    Re = oil.density_si * Q / (math.pi * D_si**2 / 4) * D_si / oil.viscosity_si
+    print(f'  Re = {Re:.4g}')
+    dP = _chain_dP(components, oil, flow_rate)
+    print(f'  Total dP = {ureg.Quantity(-dP, "Pa").to("psi"):.3f~P}')
+    print('Textbook solution: Re = 318, dP = 2.85 psi')
+
+def test_Crane_4_9():
+    #Crane TP-410 example 4-9 (page 4-5): S.A.E. 70 lube oil at 100 F flows through 5" Sch 40 pipe at 600 gpm.
+    #P1 -> 5" Class 150 gate valve (full area seat, wide open) -> 175 ft horizontal -> 5" weld elbow (5" R) ->
+    #50 ft vertical riser -> 5" Class 150 angle valve (full area seat, wide open) -> 75 ft horizontal -> P2 (elevation 50 ft).
+    #Find velocity and the pressure difference P1 - P2. Flow is laminar (Re ~ 718).
+    #The weld elbow uses the repo's Bend class, whose Re-dependent K differs from Crane's fixed 20 f_T in laminar flow
+    #(K ~ 1.0 vs 0.32), but the elbow is a small part of the total so P1 - P2 still agrees within ~1%.
+    from incompressible import Incompressible_Fluid, Line_Segment, Valve, Bend
+    from fluids.fittings import K_gate_valve_Crane, K_angle_valve_Crane
+
+    oil = Incompressible_Fluid(density=ureg.Quantity(56.1, "lb/ft^3"), viscosity=ureg.Quantity(470, "cP"))
+    ID = ureg.Quantity(5.047, "inch")
+    D_si = ID.to("m").magnitude
+    roughness = ureg.Quantity(0.00015, "ft")
+    flow_rate = ureg.Quantity(600, "gal/min")
+
+    K_gate = K_gate_valve_Crane(D_si, D_si, angle=0.0)
+    K_angle = K_angle_valve_Crane(D_si, D_si, style=1)   # style 1 = 150 f_T
+    print(f'  K gate valve = {K_gate:.3f} (textbook 0.128), K angle valve = {K_angle:.3f} (textbook 2.40)')
+
+    elbow = Bend(ID, 90, 1.0, name='weld elbow', roughness=roughness)
+    components = [Valve(ID, K=K_gate, name='gate valve'),
+                  Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(175, "ft"),
+                               elevation_change=0.0, name='175 ft horizontal'),
+                  elbow,
+                  Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(50, "ft"),
+                               elevation_change=ureg.Quantity(50, "ft"), name='50 ft riser'),
+                  Valve(ID, K=K_angle, name='angle valve'),
+                  Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(75, "ft"),
+                               elevation_change=0.0, name='75 ft horizontal')]
+
+    Q = flow_rate.to("m^3/s").magnitude
+    v = Q / (math.pi * D_si**2 / 4)
+    Re = oil.density_si * v * D_si / oil.viscosity_si
+    K_elbow = -elbow.dP(oil, flow_rate) / (0.5 * oil.density_si * v**2)
+    print(f'  Re = {Re:.4g}, K weld elbow (Bend class) = {K_elbow:.3f} (textbook 0.32)')
+    dP = _chain_dP(components, oil, flow_rate)
+    print(f'  v = {ureg.Quantity(v, "m/s").to("ft/s"):.2f~P}, P1 - P2 = {ureg.Quantity(-dP, "Pa").to("psi"):.2f~P}')
+    print('Textbook solution: Re = 718, v = 9.6 ft/s, P1 - P2 = 56.6 psi')
+
+def test_Crane_4_11():
+    #Crane TP-410 example 4-11 (page 4-6): water at 180 F flows at 15 gpm through a flat heating coil of 1" Sch 40
+    #pipe: 18 ft of straight pipe, two 90 deg bends and seven 180 deg bends, all with 4" bend radius.
+    #Find the pressure drop from A to B. Bends use the repo's Bend class (textbook uses Crane r/d = 4 bend K).
+    #Expected deviation: the Bend class (Rennels correlation via fluids.bend_rounded, with steel roughness) gives
+    #K ~ 0.27 / 0.45 for the 90 / 180 deg bends vs Crane's 0.32 / 0.55, so the total comes out ~1.74 psi vs the
+    #textbook 1.91 psi. Passing method='Crane' to Bend gives K ~ 0.30 / 0.52 and closes most of the gap.
+    #Pipe friction agrees closely (f = 0.024 in both).
+    from incompressible import Incompressible_Fluid, Line_Segment, Bend
+
+    water = Incompressible_Fluid(density=ureg.Quantity(60.57, "lb/ft^3"), viscosity=ureg.Quantity(0.34, "cP"))
+    ID = ureg.Quantity(1.049, "inch")
+    D_si = ID.to("m").magnitude
+    flow_rate = ureg.Quantity(15, "gal/min")
+    bend_dias = 4.0 / 1.049
+    roughness = ureg.Quantity(0.00015, "ft")
+
+    components = [Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(18, "ft"),
+                               elevation_change=0.0, name='18 ft 1" pipe')]
+    components += [Bend(ID, 90, bend_dias, name=f'90 deg bend {i+1}', roughness=roughness) for i in range(2)]
+    components += [Bend(ID, 180, bend_dias, name=f'180 deg bend {i+1}', roughness=roughness) for i in range(7)]
+
+    Q = flow_rate.to("m^3/s").magnitude
+    v = Q / (math.pi * D_si**2 / 4)
+    Re = water.density_si * v * D_si / water.viscosity_si
+    vel_head = 0.5 * water.density_si * v**2
+    K_90 = -components[1].dP(water, flow_rate) / vel_head
+    K_180 = -components[3].dP(water, flow_rate) / vel_head
+    print(f'  Re = {Re:.4g}, K 90 deg bend = {K_90:.3f} (textbook 0.32), '
+          f'K 180 deg bend = {K_180:.3f} (textbook 0.553)')
+    dP = _chain_dP(components, water, flow_rate)
+    print(f'  Total dP = {ureg.Quantity(-dP, "Pa").to("psi"):.3f~P}')
+    print('Textbook solution: Re = 1.3e5, dP = 1.91 psi')
+    print('The deviation between the Crane textbook and calculated solutions occurs due to the use of different correlations for the loss coefficient for bends.')
+    print('This repo uses a more modern correlation via the python fluids library, while the Crane textbook uses an older correlation')
+
+def test_Crane_4_12():
+    #Crane TP-410 example 4-12 (page 4-7): 60 ft of 12" Sch 40 steel pipe containing a standard gate valve 10 ft from
+    #the entrance discharges 60 F water to atmosphere from a reservoir. The entrance projects inward into the
+    #reservoir and its center line is 12 ft below the water level. Find the diameter of a thin-plate orifice that
+    #restricts the velocity to 10 ft/s with the gate valve wide open.
+    #The repo's Orifice computes K from the Reader-Harris-Gallagher Cd (corner taps) via
+    #fluids.flow_meter.discharge_coefficient_to_K, rather than Crane's chart-based K ~ (1-beta^2)/(C^2 beta^4),
+    #so a bore within a few percent of the textbook value is expected.
+    import warnings
+    from scipy.optimize import brentq
+    from incompressible import Incompressible_Fluid, Line_Segment, Valve, Orifice
+    from fluids.fittings import K_gate_valve_Crane, entrance_distance
+
+    water = Incompressible_Fluid(density=ureg.Quantity(62.371, "lb/ft^3"), viscosity=ureg.Quantity(1.1, "cP"))
+    ID = ureg.Quantity(11.938, "inch")
+    D_si = ID.to("m").magnitude
+    WT_si = ureg.Quantity(0.406, "inch").to("m").magnitude
+    roughness = ureg.Quantity(0.00015, "ft")
+    v_target = ureg.Quantity(10, "ft/s").to("m/s").magnitude
+    flow_rate = ureg.Quantity(v_target * math.pi * D_si**2 / 4, "m^3/s")
+    dP_available = water.density_si * G_SI * ureg.Quantity(12, "ft").to("m").magnitude
+
+    K_entrance = entrance_distance(D_si, t=WT_si, method='Crane')
+    K_gate = K_gate_valve_Crane(D_si, D_si, angle=0.0)
+    print(f'  K entrance = {K_entrance:.3f} (textbook 0.78), K gate valve = {K_gate:.3f} (textbook 0.10)')
+
+    fixed_components = [Valve(ID, K=K_entrance, name='entrance (inward projecting)'),
+                        Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(10, "ft"),
+                                     elevation_change=0.0, name='10 ft 12" pipe'),
+                        Valve(ID, K=K_gate, name='gate valve'),
+                        Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(50, "ft"),
+                                     elevation_change=0.0, name='50 ft 12" pipe'),
+                        Valve(ID, K=1.0, name='exit')]
+    dP_fixed = sum(c.dP(water, flow_rate) for c in fixed_components)
+    K_fixed = -dP_fixed / (0.5 * water.density_si * v_target**2)
+    print(f'  K total excluding orifice = {K_fixed:.3f} (textbook 2.72)')
+
+    # Find the bore that consumes the remaining head at the target velocity.
+    def residual(Do_si):
+        return Orifice(D_si, Do_si).dP(water, flow_rate) + dP_fixed + dP_available
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        Do_si = brentq(residual, 0.3 * D_si, 0.95 * D_si, xtol=1e-7)
+
+    K_orifice = -Orifice(D_si, Do_si).dP(water, flow_rate) / (0.5 * water.density_si * v_target**2)
+    print(f'  K orifice = {K_orifice:.3f} (textbook 5.0)')
+    print(f'  Orifice bore = {ureg.Quantity(Do_si, "m").to("inch"):.2f~P}, beta = {Do_si / D_si:.3f}')
+    print('Textbook solution: orifice bore = 8.1 in, beta = 0.68')
+
+def test_Crane_4_13():
+    #Crane TP-410 example 4-13 (page 4-7): fuel oil with density 0.815 g/cm^3 and kinematic viscosity 2.7 cSt flows
+    #through 30 m of 50 mm ID steel pipe at 7.0 L/s. Find head loss in meters of fluid and pressure drop in
+    #kg/cm^2, bar, and MPa.
+    from incompressible import Incompressible_Fluid, Line_Segment
+
+    rho = ureg.Quantity(0.815, "g/cm^3")
+    nu = ureg.Quantity(2.7, "centistokes")
+    oil = Incompressible_Fluid(density=rho, viscosity=(rho * nu).to("Pa*s"))
+    ID = ureg.Quantity(50, "mm")
+    flow_rate = ureg.Quantity(7.0, "L/s")
+
+    pipe = Line_Segment(roughness=ureg.Quantity(0.00015, "ft"), id_val=ID, length=ureg.Quantity(30, "m"),
+                        elevation_change=0.0)
+    D_si = ID.to("m").magnitude
+    v = flow_rate.to("m^3/s").magnitude / (math.pi * D_si**2 / 4)
+    Re = v * D_si / nu.to("m^2/s").magnitude
+    dP = -ureg.Quantity(pipe.dP(oil, flow_rate), "Pa")
+    h_L = dP.magnitude / (oil.density_si * G_SI)
+    print(f'  v = {v:.3f} m/s, Re = {Re:.4g}')
+    print(f'  h_L = {h_L:.2f} m, dP = {dP.to("kgf/cm^2"):.3f~P}, {dP.to("bar"):.3f~P}, {dP.to("MPa"):.4f~P}')
+    print('Textbook solution: v = 3.566 m/s, Re = 6.6e4, h_L = 8.95 m, dP = 0.729 kg/cm^2, 0.715 bar, 0.0715 MPa')
+
+def test_Crane_4_14():
+    #Crane TP-410 example 4-14 (page 4-8): water at 60 F flows at 400 gpm. P1 -> 110 ft of 4" Sch 40 pipe ->
+    #5" x 4" reducing welding elbow (7.5" R) -> 75 ft 5" vertical riser -> 5" welding elbow (7.5" R) ->
+    #150 ft of 5" Sch 40 pipe -> P2 at elevation 75 ft. Find velocity in both pipe sizes and P1 - P2.
+    #The reducing elbow is modeled as Crane does: a sudden enlargement followed by a straight-size 5" elbow.
+    #Contraction_Expansion includes the Bernoulli static-pressure recovery, i.e. the textbook (v2^2 - v1^2)/2g term.
+    from incompressible import Incompressible_Fluid, Line_Segment, Bend, Contraction_Expansion
+
+    water = Incompressible_Fluid(density=ureg.Quantity(62.371, "lb/ft^3"), viscosity=ureg.Quantity(1.1, "cP"))
+    ID_4 = ureg.Quantity(4.026, "inch")
+    ID_5 = ureg.Quantity(5.047, "inch")
+    roughness = ureg.Quantity(0.00015, "ft")
+    flow_rate = ureg.Quantity(400, "gal/min")
+    bend_dias = 7.5 / 5.047
+
+    elbow_5 = Bend(ID_5, 90, bend_dias, name='5" weld elbow', roughness=roughness)
+    components = [Line_Segment(roughness=roughness, id_val=ID_4, length=ureg.Quantity(110, "ft"),
+                               elevation_change=0.0, name='110 ft 4" pipe'),
+                  Contraction_Expansion(ID_4, ID_5, name='4" -> 5" enlargement'),
+                  Bend(ID_5, 90, bend_dias, name='5" x 4" reducing elbow', roughness=roughness),
+                  Line_Segment(roughness=roughness, id_val=ID_5, length=ureg.Quantity(75, "ft"),
+                               elevation_change=ureg.Quantity(75, "ft"), name='75 ft 5" riser'),
+                  elbow_5,
+                  Line_Segment(roughness=roughness, id_val=ID_5, length=ureg.Quantity(150, "ft"),
+                               elevation_change=0.0, name='150 ft 5" pipe')]
+
+    Q = flow_rate.to("m^3/s").magnitude
+    v_4 = Q / (math.pi * ID_4.to("m").magnitude**2 / 4)
+    v_5 = Q / (math.pi * ID_5.to("m").magnitude**2 / 4)
+    K_elbow = -elbow_5.dP(water, flow_rate) / (0.5 * water.density_si * v_5**2)
+    print(f'  v (4") = {ureg.Quantity(v_4, "m/s").to("ft/s"):.2f~P}, v (5") = {ureg.Quantity(v_5, "m/s").to("ft/s"):.2f~P}')
+    print(f'  K 5" weld elbow (Bend class) = {K_elbow:.3f} (textbook 0.22)')
+    dP = _chain_dP(components, water, flow_rate)
+    print(f'  P1 - P2 = {ureg.Quantity(-dP, "Pa").to("psi"):.2f~P}')
+    print('Textbook solution: v (4") = 10.08 ft/s, v (5") = 6.42 ft/s, P1 - P2 = 39.0 psi')
+
+def test_Crane_4_15():
+    #Crane TP-410 example 4-15 (page 4-9): water at 70 F is pumped at 100 gpm through 500 ft of 3" Sch 40 pipe
+    #containing a 3" standard gate valve, a 2-1/2" globe lift check valve with wing-guided disc installed with
+    #reducers in 3" pipe, and four 3" standard 90 deg threaded elbows, discharging to atmosphere 400 ft above the
+    #pump. Find the total discharge head H and the brake horsepower for a pump with 70% efficiency.
+    #For an incompressible single-diameter chain the order of components doesn't affect the total, so the pipe is
+    #represented as one 500 ft segment rising 400 ft.
+    from incompressible import Incompressible_Fluid, Line_Segment, Valve, CheckValve
+    from fluids.fittings import ft_Crane, K_gate_valve_Crane, K_lift_check_valve_Crane
+
+    water = Incompressible_Fluid(density=ureg.Quantity(62.305, "lb/ft^3"), viscosity=ureg.Quantity(0.95, "cP"))
+    ID = ureg.Quantity(3.068, "inch")
+    D_si = ID.to("m").magnitude
+    D_valve_si = ureg.Quantity(2.469, "inch").to("m").magnitude
+    flow_rate = ureg.Quantity(100, "gal/min")
+    efficiency = 0.70
+
+    fT = ft_Crane(D_si)
+    K_elbow = 30.0 * fT
+    K_gate = K_gate_valve_Crane(D_si, D_si, angle=0.0)
+    K_check = K_lift_check_valve_Crane(D_valve_si, D_si, angled=False)
+    print(f'  f_T = {fT:.4f} (textbook 0.018), K elbow = {K_elbow:.3f} (textbook 0.54), '
+          f'K gate = {K_gate:.3f} (textbook 0.14), K check = {K_check:.2f} (textbook 27.0)')
+
+    components = [Valve(ID, K=K_gate, name='gate valve'),
+                  CheckValve(ID, K=K_check, name='lift check valve'),
+                  Line_Segment(roughness=ureg.Quantity(0.00015, "ft"), id_val=ID, length=ureg.Quantity(500, "ft"),
+                               elevation_change=ureg.Quantity(400, "ft"), name='500 ft 3" pipe (+400 ft)')]
+    components += [Valve(ID, K=K_elbow, name=f'threaded elbow {i+1}') for i in range(4)]
+    components.append(Valve(ID, K=1.0, name='exit'))
+
+    dP = _chain_dP(components, water, flow_rate)
+    H = -dP / (water.density_si * G_SI)
+    bhp = -dP * flow_rate.to("m^3/s").magnitude / efficiency
+    print(f'  H = {ureg.Quantity(H, "m").to("ft"):.1f~P}, bhp = {ureg.Quantity(bhp, "W").to("hp"):.2f~P}')
+    print('Textbook solution: h_L = 21 ft, H = 421 ft, bhp = 15.2')
+
+def test_Crane_4_17():
+    #Crane TP-410 example 4-17 (page 4-10): crude oil, 30 deg API at 15.6 C with a viscosity of 75 SSU (12.5 cP), flows
+    #through 12" Sch 30 steel pipe at 1900 barrels/hour. The pipeline is 50 miles long with discharge 2000 ft above
+    #the pump inlet. Find the brake horsepower of a pump with 67% efficiency.
+    from incompressible import Incompressible_Fluid, Line_Segment
+
+    oil = Incompressible_Fluid.from_api_gravity(30, ureg.Quantity(12.5, "cP"))
+    ID = ureg.Quantity(12.09, "inch")
+    D_si = ID.to("m").magnitude
+    roughness = ureg.Quantity(0.00015, "ft")
+    length = ureg.Quantity(50, "mile")
+    flow_rate = ureg.Quantity(1900, "oil_bbl/hr")
+    efficiency = 0.67
+
+    flat = Line_Segment(roughness=roughness, id_val=ID, length=length, elevation_change=0.0)
+    rising = Line_Segment(roughness=roughness, id_val=ID, length=length, elevation_change=ureg.Quantity(2000, "ft"))
+
+    Q = flow_rate.to("m^3/s").magnitude
+    Re = oil.density_si * Q / (math.pi * D_si**2 / 4) * D_si / oil.viscosity_si
+    dP_friction = -flat.dP(oil, flow_rate)
+    dP_total = -rising.dP(oil, flow_rate)
+    h_L = dP_friction / (oil.density_si * G_SI)
+    H = dP_total / (oil.density_si * G_SI)
+    bhp = dP_total * Q / efficiency
+    print(f'  rho = {ureg.Quantity(oil.density_si, "kg/m^3").to("lb/ft^3"):.2f~P}, Re = {Re:.4g}')
+    print(f'  Friction dP = {ureg.Quantity(dP_friction, "Pa").to("psi"):.1f~P}, h_L = {ureg.Quantity(h_L, "m").to("ft"):.0f~P}')
+    print(f'  H = {ureg.Quantity(H, "m").to("ft"):.0f~P}, bhp = {ureg.Quantity(bhp, "W").to("hp"):.0f~P}')
+    print('Textbook solution: rho = 54.64 lb/ft^3, Re = 24300, dP = 533 psi, h_L = 1405 ft, H = 3405 ft, bhp = 1496 (say 1500)')
+
+def test_Crane_4_16():
     #Crane TP 410 example 4-16. Air at 65 psig, 110 F flows through 75 ft of 1" S/40 pipe at 100 scf/minute rate. Find pressure drop and velocity in ft/minute
     from compressible_flow import (
         Line_Segment, Bend, Contraction_Expansion, _build_phase_limits,
@@ -550,7 +918,11 @@ def test_Crane_4_10():
 
 
 
-def test_Crane_gas_pipeline():
+def test_Crane_4_18():
+    #Crane 4-18 example:
+    #Natural gas pipeline, 14" diameter Schedule 20 pipe, 100 miles long. Inlet pressure 1300 psia, outlet pressure 300 psia, average temperature 40 F (isothermal assumption)
+    #Gas composition 75% methane, 21% ethane, 4% propane. 
+    #Find flow rate in MMSCFD. Textbook gives three solutions, using Simplified Compressible Flow formula, Weymouth formula, and Panhandle formula.
     from compressible_flow import (
         Line_Segment, Bend, Contraction_Expansion, _build_phase_limits,
         _safe_update_PT, compressible_changing_area_K,
@@ -646,8 +1018,10 @@ def test_Crane_gas_pipeline():
             Q_mmscfd = Q_mmscfd * (P_out / P_target)
     print('The textbook solution is given using 3 methods --\n Isothermal equation: 107.8 mmscfd, Weymouth equation: 105. 1 mmscfd, Panhandle equation: 128.2 mmscfd')
 
-def test_Crane_choked_steam():
-    #NOTE this problem is a dead end for this program, because it starts as saturated vapor and immediately goes two-phase upon expansion.
+def test_Crane_4_20():
+    #Steam header at 170 psia with saturated steam feeds a 30 feet of 2" Sch-40 pipe with one SR 90 ell and fully open convention plug type disc globe valve. End of pipe is at atmospheric pressure.
+    #Find flow rate in lb/hr
+    #NOTE this problem is a dead end for this program, because it starts as saturated vapor and immediately goes two-phase upon expansion. Two-phase fluids are not currently supported but are subject for future improvment.
     from compressible_flow import (
         Line_Segment, Bend, Contraction_Expansion, Valve,
         _build_phase_limits, _safe_update_PT, compressible_changing_area_K,
@@ -970,18 +1344,38 @@ if __name__ == "__main__":
     print('de Nevers example 6.4 (incompressible fluid friction with pipe):')
     test_deNevers6_4()
 
+    incompressible_crane_tests = [
+        ('4-6',  'reduced port ball valve, tank discharge', test_Crane_4_6),
+        ('4-7',  'laminar lube oil, tank discharge',        test_Crane_4_7),
+        ('4-8',  'laminar lube oil, globe valve',           test_Crane_4_8),
+        ('4-9',  'laminar lube oil with elevation',         test_Crane_4_9),
+        ('4-11', 'water heating coil bends',                test_Crane_4_11),
+        ('4-12', 'orifice sizing',                          test_Crane_4_12),
+        ('4-13', 'SI units fuel oil',                       test_Crane_4_13),
+        ('4-14', 'Bernoulli with pipe size change',         test_Crane_4_14),
+        ('4-15', 'pump head and horsepower',                test_Crane_4_15),
+        ('4-17', 'crude oil pipeline pump sizing',          test_Crane_4_17),
+    ]
+    for number, description, test_fn in incompressible_crane_tests:
+        print('--------------------------------------------------------')
+        print(f'\nCrane TP410 example {number} ({description})')
+        test_fn()
+
     print('--------------------------------------------------------')
     print('\nCrane TP410 example 4-18')
-    test_Crane_gas_pipeline()
+    test_Crane_4_18()
 
     print('--------------------------------------------------------')
     print('\nCrane TP410 example 4-16')
-    test_Crane_air_line()
+    test_Crane_4_16()
 
     print('--------------------------------------------------------')
     print('\nCrane TP410 example 4-10')
     test_Crane_4_10()
 
+    print('--------------------------------------------------------')
+    print('\nCrane TP410 example 4-20 (KNOWN FAILING TEST DUE TO TWO PHASE FLOW)') 
+    test_Crane_4_20() #Known failing test
 
     print('--------------------------------------------------------')
     print('\nCrane TP410 example 4-21')

@@ -60,7 +60,7 @@ Liquid pipeline hydraulics. Components inherit geometry from `Base_*` and add Da
 ### `Incompressible_Fluid`
 Stores density (kg/m³) and dynamic viscosity (Pa·s) as the working fluid properties. Both can be supplied as pint `Quantity` objects or plain SI floats. Optional `vapor_pressure` and `critical_pressure` slots (`vapor_pressure_si`, `critical_pressure_si`) are consumed by the cavitation checks on `Valve`, `CheckValve`, and `Orifice`; when omitted those checks are silently skipped.
 
-`Incompressible_Fluid.from_api_gravity(api_gravity, viscosity)` constructs the fluid from petroleum API gravity using `ρ = 1000 · 141.5 / (API + 131.5)`.
+`Incompressible_Fluid.from_api_gravity(api_gravity, viscosity, **kwargs)` constructs the fluid from petroleum API gravity using `ρ = 999.016 · 141.5 / (API + 131.5)` (water at 60 °F as the reference; the result is the 60 °F density, with no temperature correction). Extra kwargs (`vapor_pressure`, `critical_pressure`) pass through to the constructor.
 
 ### `Line_Segment` (inherits `Base_Line_Segment`)
 Adds the methods:
@@ -95,7 +95,7 @@ Adds `dP(fluid, flow_rate)` returning the total static pressure change (Bernoull
 
 ### Module-level functions
 - **`dP_friction(fluid, flow_rate, flow_area, eps, D_h, dL)`** — Darcy-Weisbach friction loss for a uniform pipe length.
-- **`dP_bend(fluid, flow_rate, Di, angle_deg, bend_dias)`** — bend loss for callers who don't want to build a `Bend` instance.
+- **`dP_bend(fluid, flow_rate, Di, angle_deg, bend_dias, roughness=0.0, method="Rennels")`** — bend loss for callers who don't want to build a `Bend` instance. `Bend` takes the same optional `roughness` (wall roughness for the K correlation; default smooth) and `method` (`fluids.fittings.bend_rounded` correlation: `Rennels`, `Crane`, `Miller`, `Ito`, `Swamee`).
 - **`dP_contraction_expansion(fluid, flow_rate, Di_US, Di_DS)`** — total static pressure change through a contraction or expansion.
 - **`print_results(fluid, segment, flow_rate, dP_total_Pa)`** — prints a formatted summary (inlet velocity, line volume, dP) in mixed US / SI units.
 - **`export_pressure_profile(segment, fluid, flow_rate, output_path, P0=0.0)`** — calls `pressure_profile()` and writes a per-point CSV (`point`, `distance_m`, `elevation_m`, `P_Pa`, `v_ms`).

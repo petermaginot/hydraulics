@@ -6,7 +6,8 @@ This module provides fluid property storage, pipe-component classes with
 pressure-drop calculations, and helper functions for computing and exporting
 pressure profiles along liquid pipelines.
 
-The component classes (Line_Segment, Bend, Contraction_Expansion) inherit
+The component classes (Line_Segment, Bend, Valve, CheckValve, Orifice,
+Contraction_Expansion) inherit
 geometry storage and CSV-loading logic from the base classes in
 component_classes.py, adding incompressible-flow pressure-drop methods.
 
@@ -23,6 +24,14 @@ Bend  (inherits Base_Bend)
 
 Valve  (inherits Base_Valve)
     Adds dP() using the pre-computed K-factor stored on the instance.
+
+CheckValve  (inherits Base_CheckValve)
+    Adds forward-flow dP() using the stored K-factor; reverse flow is sealed
+    at the network level.
+
+Orifice  (inherits Base_Orifice)
+    Adds dP() using the Reader-Harris-Gallagher discharge coefficient
+    converted to a permanent-loss K-factor, with a cavitation check.
 
 Contraction_Expansion  (inherits Base_Contraction_Expansion)
     Adds dP() using Bernoulli velocity-head exchange plus K-factor loss.
@@ -69,6 +78,8 @@ from component_classes import (
     _flow_props_from_id,
     ureg,
 )
+
+_GRAVITY_MS2 = 9.80665   # m/s^2, standard gravity (matches compressible_flow)
 
 
 # ---------------------------------------------------------------------------
@@ -125,18 +136,25 @@ class Incompressible_Fluid:
             self.critical_pressure_si = None
 
     @classmethod
-    def from_api_gravity(cls, api_gravity, viscosity):
+    def from_api_gravity(cls, api_gravity, viscosity, **kwargs):
         """Construct an Incompressible_Fluid from API gravity.
 
-        Density is derived using the standard API formula:
-            rho [kg/m^3] = 1000 * 141.5 / (API + 131.5)
+        API gravity defines specific gravity relative to water at 60 F:
+            SG(60F/60F)     = 141.5 / (API + 131.5)
+            rho [kg/m^3]    = SG * 999.016
+        where 999.016 kg/m^3 is the density of water at 60 F (15.56 C).
+        The result is the density at 60 F; no temperature correction is
+        applied, so supply density directly for oils at other temperatures.
 
         Args:
             api_gravity: float, dimensionless API degrees.
             viscosity  : pint Quantity or plain float (Pa*s if float).
+            **kwargs   : forwarded to the constructor (vapor_pressure,
+                         critical_pressure).
         """
-        rho_si = 1000.0 * 141.5 / (float(api_gravity) + 131.5)
-        return cls(density=rho_si, viscosity=viscosity)
+        rho_water_60F = 999.016   # kg/m^3
+        rho_si = rho_water_60F * 141.5 / (float(api_gravity) + 131.5)
+        return cls(density=rho_si, viscosity=viscosity, **kwargs)
 
     def __repr__(self):
         rho_q = ureg.Quantity(self.density_si, "kg/m^3")
@@ -276,7 +294,6 @@ class Line_Segment(Base_Line_Segment):
                 "two points."
             )
 
-        grav_constant = 9.8066   # m/s^2
         _AREA_TOL     = 1e-9     # m^2, absolute tolerance for area equality
 
         rho = fluid.density_si
@@ -319,7 +336,7 @@ class Line_Segment(Base_Line_Segment):
             dP_friction = -(f_darcy / 2.0) * rho * v_in ** 2 / D_h_in * dL
 
             # 2. Elevation (hydrostatic) over this slice.
-            dP_elevation = -rho * grav_constant * dz
+            dP_elevation = -rho * _GRAVITY_MS2 * dz
 
             P_cur += dP_friction + dP_elevation
 
@@ -472,13 +489,18 @@ class Bend(Base_Bend):
         Di        : pint Quantity or float (m if float).  Pipe inner diameter.
         ang_deg   : float.  Bend angle [degrees].
         bend_dias : float.  Bend radius as a multiple of Di.
+        roughness : pint Quantity or float (m if float).  Wall roughness
+                    for the K correlation.  Default 0.0 (smooth).
+        method    : str.  fluids.fittings.bend_rounded method.  Default
+                    'Rennels'.
     """
 
     def dP(self, fluid, flow_rate):
         """Permanent pressure loss through the bend [Pa].
 
-        Uses the fluids.fittings.bend_rounded() K-factor correlation, which
-        accounts for bend angle, bend radius, and Reynolds number:
+        Uses the fluids.fittings.bend_rounded() K-factor correlation (method
+        and wall roughness taken from the instance), which accounts for bend
+        angle, bend radius, Reynolds number, and roughness:
 
             dP = -K * (1/2) * rho * v^2
 
@@ -504,6 +526,8 @@ class Bend(Base_Bend):
             bend_diameters=self.bend_dias,
             angle=self.ang_deg,
             Re=Re,
+            roughness=self.roughness_si,
+            method=self.method,
         )
         return -K * 0.5 * rho * v ** 2
 
@@ -542,6 +566,7 @@ class Bend(Base_Bend):
         K = fluids.fittings.bend_rounded(
             Di=Di, bend_diameters=self.bend_dias,
             angle=self.ang_deg, Re=1e6,
+            roughness=self.roughness_si, method=self.method,
         )
         for _ in range(8):
             Q_new  = A * math.sqrt(2.0 * dP_drop / (K * rho))
@@ -549,6 +574,7 @@ class Bend(Base_Bend):
             K_new  = fluids.fittings.bend_rounded(
                 Di=Di, bend_diameters=self.bend_dias,
                 angle=self.ang_deg, Re=Re_new,
+                roughness=self.roughness_si, method=self.method,
             )
             if abs(K_new - K) / max(K, 1e-12) < 1e-8:
                 K = K_new
@@ -835,6 +861,37 @@ class CheckValve(Base_CheckValve):
 # Orifice -- incompressible child class
 # ---------------------------------------------------------------------------
 
+def _rhg_reynolds_warning(orifice, Re_D):
+    """Warn if the Reader-Harris-Gallagher Cd is extrapolated below its
+    Reynolds-number limit.
+
+    The geometric limits (beta, Di, Do) are checked once in
+    Base_Orifice.__init__; only the flow-dependent Re limit is checked here.
+    Limits are the ISO 5167-2 / ASME MFC-3M ranges listed in the
+    fluids.flow_meter.C_Reader_Harris_Gallagher documentation
+    (https://fluids.readthedocs.io/fluids.flow_meter.html):
+        corner / D-D/2 taps: Re_D >= 5000, and Re_D >= 16000 beta^2 for beta > 0.56
+        flange taps:         Re_D >= 5000 and Re_D >= 170000 beta^2 Di [m]
+    fluids still returns a Cd below these limits without complaint; this only
+    flags the result as an extrapolation.  Results are unchanged.
+    """
+    beta = orifice.beta
+    if orifice.taps == "flange":
+        Re_min = max(5000.0, 170000.0 * beta**2 * orifice.Di_si)
+    elif beta > 0.56:
+        Re_min = max(5000.0, 16000.0 * beta**2)
+    else:
+        Re_min = 5000.0
+    if Re_D < Re_min:
+        name_str = f"'{orifice.name}'" if orifice.name else "orifice"
+        warnings.warn(
+            f"Orifice {name_str}: Re_D={Re_D:.3g} is below the "
+            f"Reader-Harris-Gallagher validity limit of {Re_min:.3g}; "
+            f"discharge coefficient is extrapolated.",
+            UserWarning, stacklevel=3,
+        )
+
+
 class Orifice(Base_Orifice):
     """Square-edged concentric orifice plate with incompressible pressure-drop
     calculation.
@@ -904,6 +961,9 @@ class Orifice(Base_Orifice):
         else:
             Cd = fluids.flow_meter.C_Reader_Harris_Gallagher(
                 D=Di, Do=Do, rho=rho, mu=mu, m=m, taps=self.taps
+            )
+            _rhg_reynolds_warning(
+                self, fluids_Reynolds(V=v_pipe, D=Di, rho=rho, mu=mu),
             )
         sigma_incipient = 1.55 + 4.88 * Cd + 5.66 * Cd**2 + 1.95 * Cd**3
         sigma_choked = 1.08 + 2.28 * Cd - 4.38 * Cd**2 + 7.57 * Cd ** 3
@@ -1004,6 +1064,10 @@ class Orifice(Base_Orifice):
 
         K = fluids.flow_meter.discharge_coefficient_to_K(D=Di, Do=Do, C=Cd)
         Q = A_pipe * math.sqrt(2.0 * dP_drop / (K * rho))
+        if self.Cd_override is None:
+            _rhg_reynolds_warning(
+                self, fluids_Reynolds(V=Q / A_pipe, D=Di, rho=rho, mu=mu),
+            )
 
         Pv = getattr(fluid, "vapor_pressure_si", None)
         if Pv is not None:
@@ -1192,7 +1256,8 @@ def dP_friction(fluid, flow_rate, flow_area, eps, D_h, dL):
     return -(f_darcy / 2.0) * rho * v ** 2 / D_h * dL
 
 
-def dP_bend(fluid, flow_rate, Di, angle_deg, bend_dias):
+def dP_bend(fluid, flow_rate, Di, angle_deg, bend_dias, roughness=0.0,
+            method="Rennels"):
     """Permanent pressure loss through a rounded pipe bend [Pa].
 
     Uses the fluids.fittings.bend_rounded() K-factor correlation.
@@ -1203,12 +1268,14 @@ def dP_bend(fluid, flow_rate, Di, angle_deg, bend_dias):
         Di        : float, pipe inner diameter [m].
         angle_deg : float, bend angle [degrees].
         bend_dias : float, bend radius in multiples of Di.
+        roughness : float, absolute wall roughness [m].  Default 0.0.
+        method    : str, bend_rounded correlation.  Default 'Rennels'.
 
     Returns:
         float, pressure change [Pa].  Always <= 0.
     """
     for name, val in [("Di", Di), ("angle_deg", angle_deg),
-                      ("bend_dias", bend_dias)]:
+                      ("bend_dias", bend_dias), ("roughness", roughness)]:
         if val < 0.0:
             raise ValueError(
                 f"dP_bend: {name} must be >= 0, got {val}."
@@ -1220,7 +1287,8 @@ def dP_bend(fluid, flow_rate, Di, angle_deg, bend_dias):
     v   = Q / A
     Re  = fluids_Reynolds(V=v, D=Di, rho=rho, mu=mu)
     K   = fluids.fittings.bend_rounded(
-        Di=Di, bend_diameters=bend_dias, angle=angle_deg, Re=Re
+        Di=Di, bend_diameters=bend_dias, angle=angle_deg, Re=Re,
+        roughness=roughness, method=method,
     )
     return -K * 0.5 * rho * v ** 2
 
