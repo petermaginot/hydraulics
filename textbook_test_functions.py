@@ -766,6 +766,59 @@ def test_Crane_4_17():
     print(f'  H = {ureg.Quantity(H, "m").to("ft"):.0f~P}, bhp = {ureg.Quantity(bhp, "W").to("hp"):.0f~P}')
     print('Textbook solution: rho = 54.64 lb/ft^3, Re = 24300, dP = 533 psi, h_L = 1405 ft, H = 3405 ft, bhp = 1496 (say 1500)')
 
+def test_Crane_4_25():
+    #Crane TP-410 example 4-25 (page 4-16): a rectangular concrete overflow aqueduct, 25 ft high and 16.5 ft wide, with
+    #absolute roughness 0.01 ft, runs 1000 ft from a reservoir. The reservoir surface is 200 ft above the outlet.
+    #Find the discharge rate in cfs for 60 F water. Sharp-edged entrance (K = 0.5) and exit to atmosphere (K = 1.0).
+    #The duct is a noncircular Line_Segment (hydraulic diameter 4*R_H = 4*A/P_wetted). The 200 ft of head is applied as
+    #the reservoir node pressure, so the duct is entered as horizontal to avoid counting the elevation twice.
+    #Entrance and exit are Valve components; a Valve only uses Di to compute flow area, so they are given the
+    #area-equivalent diameter sqrt(4A/pi) so that their velocity head matches the duct velocity q/A.
+    #Expected deviation in Re only: the textbook's Re = 473 q rho / (R_H mu) is the circular-pipe formula, which implicitly
+    #uses a flow area of pi*D_h^2/4 = 310 ft^2 instead of the actual 412.5 ft^2, overstating Re by ~1.33x
+    #(1.64e8 vs rho*v*D_h/mu = 1.24e8). The flow is fully turbulent either way, so f and the discharge are unaffected.
+    from network import Network
+    from incompressible import Incompressible_Fluid, Line_Segment, Valve
+
+    water = Incompressible_Fluid(density=ureg.Quantity(62.371, "lb/ft^3"), viscosity=ureg.Quantity(1.1, "cP"))
+    height = ureg.Quantity(25, "ft").to("m").magnitude
+    width = ureg.Quantity(16.5, "ft").to("m").magnitude
+    area = height * width
+    D_h = 4 * area / (2 * (height + width))
+    D_area_equiv = math.sqrt(4 * area / math.pi)
+
+    duct = Line_Segment(roughness=ureg.Quantity(0.01, "ft"), flow_area=area, hydraulic_diameter=D_h,
+                        noncircular=True, length=ureg.Quantity(1000, "ft"), elevation_change=0.0, name='aqueduct')
+    components = [Valve(D_area_equiv, K=0.5, name='entrance (sharp)'),
+                  duct,
+                  Valve(D_area_equiv, K=1.0, name='exit')]
+    print(f'  Hydraulic radius = {ureg.Quantity(D_h / 4, "m").to("ft"):.2f~P} (textbook 4.97 ft), '
+          f'D_h = {ureg.Quantity(D_h, "m").to("ft"):.2f~P} (textbook 19.88 ft)')
+
+    P_atm = ureg.Quantity(14.696, "psi").to("Pa").magnitude
+    P_reservoir = P_atm + water.density_si * G_SI * ureg.Quantity(200, "ft").to("m").magnitude
+
+    net = Network()
+    net.add_node("reservoir", P=P_reservoir)
+    net.add_node("outlet", P=P_atm)
+    net.add_edge("aqueduct", "reservoir", "outlet", components)
+
+    # The solver's default 10 kg/s starting guess is ~5 orders of magnitude too small for this aqueduct and it stalls,
+    # so seed it from a rough head-loss estimate with an assumed f = 0.02: v = sqrt(2 g h / (K_entrance + K_exit + f L/D_h)).
+    K_estimate = 0.5 + 1.0 + 0.02 * duct.profile[-1][0] / D_h
+    v_estimate = math.sqrt(2 * (P_reservoir - P_atm) / water.density_si / K_estimate)
+    result = net.solve_for_flow_rate(water, inlet="reservoir", outlet="outlet",
+                                     P_inlet=P_reservoir, P_outlet=P_atm,
+                                     mdot_init_kgs=water.density_si * v_estimate * area)
+
+    Q = result["Q_ext_m3s"]["reservoir"]
+    v = Q / area
+    Re = water.density_si * v * D_h / water.viscosity_si
+    f = -2 * duct.dP(water, ureg.Quantity(Q, "m^3/s")) * D_h / (duct.profile[-1][0] * water.density_si * v**2)
+    print(f'  Re = {Re:.3g}, f = {f:.4f} (textbook 0.017)')
+    print(f'  v = {ureg.Quantity(v, "m/s").to("ft/s"):.2f~P}, Q = {ureg.Quantity(Q, "m^3/s").to("ft^3/s"):.0f~P}')
+    print('Textbook solution: Re = 1.64e8, f = 0.017, Q = 30500 cfs')
+
 def test_Crane_4_16():
     #Crane TP 410 example 4-16. Air at 65 psig, 110 F flows through 75 ft of 1" S/40 pipe at 100 scf/minute rate. Find pressure drop and velocity in ft/minute
     from compressible_flow import (
@@ -1148,6 +1201,8 @@ def test_Crane_4_21():
     T0 = ureg.Quantity(140.0, "degF").to("K").magnitude             # stagnation T
     ID = OD - 2*WT
 
+    #The textbook gives no composition for the coke oven gas, so we will just guess a plausible composition that has
+    # a similar specific gravity and ratio of specific heats. This mix has gamma = 1.35 and sg = 0.413.
     AS = composition.define_composition(
         y_Methane         = 0.3,
         y_Ethane          = 0.03,
@@ -1156,7 +1211,8 @@ def test_Crane_4_21():
         y_CarbonDioxide   = 0.03,
         y_CarbonMonoxide  = 0.07,
         eos = "HEOS")
-
+    
+    
     # Model the header as a near-stagnation reservoir (large area, v~=0) and the
     # pipe entrance as a sharp contraction to the pipe ID.  The contraction
     # converts the stagnation state to the pipe-inlet static state AND applies
@@ -1172,6 +1228,7 @@ def test_Crane_4_21():
 
     K_entrance = fittings.contraction_sharp(Di1=Di_US.to("m").magnitude,
                                             Di2=ID.to("m").magnitude)
+    print(f'Gas spec. gravity = {(AS.molar_mass() / 0.02896546):.3f}') #air molar mass = 0.02896546 kg/mol
     print(f'Gamma = {AS.cpmolar()/AS.cvmolar():.4f}')
     print(f'Entrance contraction K (downstream-referenced) = {K_entrance:.4f}')
 
@@ -1355,6 +1412,7 @@ if __name__ == "__main__":
         ('4-14', 'Bernoulli with pipe size change',         test_Crane_4_14),
         ('4-15', 'pump head and horsepower',                test_Crane_4_15),
         ('4-17', 'crude oil pipeline pump sizing',          test_Crane_4_17),
+        ('4-25', 'rectangular concrete aqueduct',           test_Crane_4_25),
     ]
     for number, description, test_fn in incompressible_crane_tests:
         print('--------------------------------------------------------')

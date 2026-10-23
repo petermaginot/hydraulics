@@ -1,0 +1,188 @@
+{
+  "format_version": 1,
+  "regime": "compressible",
+  "nodes": [
+    {
+      "name": "Source/Sink",
+      "elevation_m": 0.0,
+      "P_Pa": null,
+      "Q_ext": {
+        "magnitude": 2.0,
+        "unit": "mmscf / day"
+      },
+      "T_K": 299.81666666666666
+    },
+    {
+      "name": "Source/Sink 1",
+      "elevation_m": 0.0,
+      "P_Pa": 4826330.1052178545,
+      "Q_ext": null,
+      "T_K": 288.7055555555556
+    }
+  ],
+  "edges": [
+    {
+      "name": "Source/Sink->Source/Sink 1",
+      "from_node": "Source/Sink",
+      "to_node": "Source/Sink 1",
+      "components": [
+        {
+          "kind": "line_segment",
+          "name": "Pipe Segment",
+          "roughness_m": 4.571999999999999e-05,
+          "noncircular": false,
+          "k_wall": null,
+          "profile": [
+            [
+              0.0,
+              0.0,
+              0.2027174,
+              0.03227542250999417
+            ],
+            [
+              1005.8399999999999,
+              0.0,
+              0.2027174,
+              0.03227542250999417
+            ]
+          ]
+        },
+        {
+          "kind": "line_segment",
+          "name": "Pipe Segment 1",
+          "roughness_m": 4.571999999999999e-05,
+          "noncircular": false,
+          "k_wall": null,
+          "profile": [
+            [
+              0.0,
+              0.0,
+              0.16002,
+              0.020111219845379686
+            ],
+            [
+              426.71999999999997,
+              -426.71999999999997,
+              0.16002,
+              0.020111219845379686
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "gui_extras": {
+    "canvas_nodes": [
+      {
+        "id": "0x2e5e8cd9d30",
+        "name": "Source/Sink",
+        "pos": [
+          0.0,
+          0.0
+        ],
+        "spec": {
+          "type": "source_sink",
+          "P_str": "",
+          "P_unit": "psi",
+          "Q_str": "2",
+          "Q_unit": "mmscf/day",
+          "elev_str": "0",
+          "elev_unit": "ft",
+          "D_str": "",
+          "D_unit": "inch",
+          "T_str": "80",
+          "T_unit": "degF"
+        }
+      },
+      {
+        "id": "0x2e5e8b779d0",
+        "name": "Pipe Segment",
+        "pos": [
+          276.3385160775567,
+          158.638777748227
+        ],
+        "spec": {
+          "type": "pipe",
+          "mode": "manual",
+          "ID_str": "",
+          "ID_unit": "inch",
+          "OD_str": "8.625",
+          "OD_unit": "inch",
+          "WT_str": ".322",
+          "WT_unit": "inch",
+          "L_str": "3300",
+          "L_unit": "ft",
+          "dz_str": "0",
+          "dz_unit": "ft",
+          "rough_str": "0.00015",
+          "rough_unit": "ft"
+        }
+      },
+      {
+        "id": "0x2e5e8b77ed0",
+        "name": "Pipe Segment 1",
+        "pos": [
+          513.0173377180565,
+          387.64152949768373
+        ],
+        "spec": {
+          "type": "pipe",
+          "mode": "manual",
+          "ID_str": "6.3",
+          "ID_unit": "inch",
+          "OD_str": "",
+          "OD_unit": "inch",
+          "WT_str": "",
+          "WT_unit": "inch",
+          "L_str": "1400",
+          "L_unit": "ft",
+          "dz_str": "-1400",
+          "dz_unit": "ft",
+          "rough_str": "0.00015",
+          "rough_unit": "ft"
+        }
+      },
+      {
+        "id": "0x2e5e8c91e00",
+        "name": "Source/Sink 1",
+        "pos": [
+          530.9281674638244,
+          630.7170760473864
+        ],
+        "spec": {
+          "type": "source_sink",
+          "P_str": "700",
+          "P_unit": "psi",
+          "Q_str": "",
+          "Q_unit": "mmscf/day",
+          "elev_str": "0",
+          "elev_unit": "ft",
+          "D_str": "",
+          "D_unit": "inch",
+          "T_str": "60",
+          "T_unit": "degF"
+        }
+      }
+    ],
+    "canvas_connections": [
+      {
+        "from_id": "0x2e5e8cd9d30",
+        "from_port": "out",
+        "to_id": "0x2e5e8b779d0",
+        "to_port": "in"
+      },
+      {
+        "from_id": "0x2e5e8b779d0",
+        "from_port": "out",
+        "to_id": "0x2e5e8b77ed0",
+        "to_port": "in"
+      },
+      {
+        "from_id": "0x2e5e8b77ed0",
+        "from_port": "out",
+        "to_id": "0x2e5e8c91e00",
+        "to_port": "in"
+      }
+    ]
+  }
+}

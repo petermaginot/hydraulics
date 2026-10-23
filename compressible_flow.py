@@ -622,8 +622,9 @@ class Line_Segment(Base_Line_Segment):
             the final converged solve.
 
         Raises:
-            ValueError      : if the profile has fewer than two points,
-                              or P2 >= inlet pressure.
+            ValueError      : if the profile has fewer than two points.
+            NoForwardFlowError : if the zero-flow outlet pressure (inlet
+                              P plus elevation head) is already <= P2.
             ChokedFlowError : if P2 is below the segment's choke limit.
         """
         if len(self.profile) < 2:
@@ -634,11 +635,10 @@ class Line_Segment(Base_Line_Segment):
         A_inlet = self.profile[0][3]
         _area_match(fs, A_inlet)
 
-        if P2 >= fs.P:
-            raise ValueError(
-                f"Line_Segment.dmdot_dT: P2 must be strictly less than the "
-                f"inlet pressure (got P2={P2:.4g} Pa, P_in={fs.P:.4g} Pa)."
-            )
+        # No `P2 >= fs.P` pre-check: a downhill segment gains elevation
+        # head, so P2 > P_in can be reachable.  _solve_mdot_for_outlet_P
+        # applies the correct test (zero-flow outlet P vs P2) and raises
+        # NoForwardFlowError when no forward flow exists.
 
         # Snapshot the inlet state so the forward closure can restore it
         # on every brentq evaluation.
@@ -1715,6 +1715,30 @@ class ChokedFlowError(RuntimeError):
         self.rho_throat  = rho_throat
         self.P_outlet    = P_outlet
         self.T_outlet    = T_outlet
+
+
+class NoForwardFlowError(ValueError):
+    """Raised by _solve_mdot_for_outlet_P when the outlet pressure at
+    (near) zero flow is already at or below the target P2 -- no positive
+    mdot can reach P2, because adding flow only adds friction.
+
+    The zero-flow outlet pressure includes elevation head, so a downhill
+    leg (gas injection well, liquid drain line) legitimately admits
+    P2 > P_inlet.  This is the correct infeasibility test; a bare
+    `P2 >= P_inlet` check is not.
+
+    Subclasses ValueError so existing callers that treat ValueError as a
+    kernel failure keep working.  Callers that want to report the
+    condition (or seal a check valve on it) catch this class first.
+    """
+    def __init__(self, P_out_zero_flow, P2, caller_name):
+        super().__init__(
+            f"{caller_name}: outlet P at zero flow ({P_out_zero_flow:.4g} Pa, "
+            f"incl. elevation head) is at or below target P2 ({P2:.4g} Pa); "
+            f"no forward flow can reach P2."
+        )
+        self.P_out_zero_flow = P_out_zero_flow
+        self.P2              = P2
 
 
 class _NoChokeBracketError(RuntimeError):
@@ -3402,7 +3426,11 @@ def _solve_mdot_for_outlet_P(
 
     The residual `fs.P - P2` is monotonically decreasing in mdot for any
     K-based friction loss (higher mdot => larger dP => lower P_out), so a
-    single bracket on `[mdot_lo, mdot_hi]` is sufficient.  The upper
+    single bracket on `[mdot_lo, mdot_hi]` is sufficient.  At the lower
+    bracket (mdot ~ 0) the outlet pressure is P_inlet plus any elevation
+    head, so a downhill leg can legitimately reach a P2 above P_inlet; the
+    feasibility test is therefore `residual(mdot_lo) > 0`, not
+    `P2 < P_inlet` (raises NoForwardFlowError otherwise).  The upper
     bracket is set just below `mdot_choked` and retreats toward zero on
     kernel failure (the subsonic ideal-gas initial-guess generators
     inside the area-change kernel can drift off the real-gas A* near the
@@ -3438,6 +3466,8 @@ def _solve_mdot_for_outlet_P(
         corresponding to that mdot (also stored on `fs.mdot`).
 
     Raises:
+        NoForwardFlowError : if the outlet pressure at mdot_lo (~ zero
+                       flow, elevation head included) is already <= P2.
         RuntimeError : if the bracket cannot be established (kernel
                        fails at every retreated upper bound), or if the
                        residual has the same sign at both ends of the
@@ -3498,8 +3528,14 @@ def _solve_mdot_for_outlet_P(
             f"between {mdot_lo:.4g} and {mdot_try:.4g} kg/s."
         )
 
-    mdot_hi, r_hi, mdot_fail = _safe_residual_at(mdot_hi)
+    # Feasibility first: at (near) zero flow the outlet sits at P_inlet
+    # plus elevation head.  If that is already at or below P2, no positive
+    # mdot can reach P2 (more flow only adds friction).
     r_lo = residual(mdot_lo)
+    if r_lo <= 0.0:
+        raise NoForwardFlowError(fs.P, P2, caller_name)
+
+    mdot_hi, r_hi, mdot_fail = _safe_residual_at(mdot_hi)
     # If r_hi is still on the same side as r_lo (positive -- need more mdot
     # to drive fs.P down to P2), the solution sits above mdot_hi.  This
     # happens whenever P2 is only slightly above the choke recovery

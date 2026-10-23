@@ -4,3 +4,4 @@ __pycache__/
 gui/__pycache__
 gui/screens/__pycache__/
 Derivation_images/Textbook_images/
+private/

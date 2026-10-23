@@ -337,10 +337,26 @@ class Compressible_Network(Network):
         # == P_in - P_target) is exactly the P_from == P_to pin a connector
         # exists to enforce, whereas the inverse (mdot - mdot_solved) residual
         # is trivially satisfied and leaves the upstream pressure unanchored.
+        #
+        # An edge whose line segments drop in elevation anywhere is also kept
+        # forward.  There the gas column adds pressure, so the outlet can sit
+        # above the inlet (e.g. an injection well), and the inverse residual
+        # becomes mdot_solved ~ sqrt(P_in - P_threshold) with P_threshold
+        # well below the outlet spec: a near-vertical slope next to an
+        # infeasible cliff that LM cannot cross.  The forward residual
+        # (walked_P_out - P_node) is smooth and nearly linear in P_in there.
         # See network.md "Compressible solver" section.
+        def _has_downhill_leg(edge):
+            return any(
+                p1[1] < p0[1]
+                for c in edge.components if hasattr(c, "profile")
+                for p0, p1 in zip(c.profile, c.profile[1:])
+            )
+
         inverse_of = [
             self._nodes[edge.to_node].P_spec_Pa is not None
             and len(edge.components) > 0
+            and not _has_downhill_leg(edge)
             for edge in self._edges
         ]
 
@@ -2054,6 +2070,96 @@ def _test_inverse_connector_to_pspec():
     assert not subsonic_warns       # no spurious infeasibility warning
 
 
+def _test_downhill_injection_well():
+    """Gas injection: Q-spec wellhead -> flat flowline -> vertical well
+    (1400 ft down) -> P-spec bottomhole.
+
+    The gas column adds ~24 psi while friction at 0.5 kg/s is < 0.1 psi,
+    so the solved wellhead P sits *below* the bottomhole spec.  Before the
+    fix the edge was dispatched inverse-mode, whose "P_target >= P_in =>
+    no flow" guard penalised exactly the solution region and LM stalled.
+    Downhill edges now use the forward residual.
+
+    Also exercises Line_Segment.dmdot_dT directly with P2 > P_in on the
+    downhill well segment (formerly rejected by a bare P2 >= P_in check).
+    """
+    from compressible_flow import Line_Segment
+    import composition
+
+    AS = composition.define_composition(
+        y_Methane=0.9, y_Ethane=0.05, y_Propane=0.02,
+        y_n_Butane=0.01, y_CarbonDioxide=0.02, eos="PR",
+    )
+    T_c_cric, P_bar, T_c, P_c = _build_phase_limits(AS)
+
+    P_bh_Pa = ureg.Quantity(700.0, "psi").to("Pa").magnitude
+    mdot_kgs = 0.5
+
+    flowline = Line_Segment(
+        roughness=ureg.Quantity(0.00015, "ft"),
+        id_val=ureg.Quantity(7.981, "inch"),
+        length=ureg.Quantity(3300.0, "ft"),
+        elevation_change=ureg.Quantity(0.0, "ft"),
+        name="flowline",
+    )
+    well = Line_Segment(
+        roughness=ureg.Quantity(0.00015, "ft"),
+        id_val=ureg.Quantity(6.3, "inch"),
+        length=ureg.Quantity(1400.0, "ft"),
+        elevation_change=ureg.Quantity(-1400.0, "ft"),
+        name="well",
+    )
+
+    net = Compressible_Network()
+    net.add_node("wellhead", Q_ext=mdot_kgs, T=300.0)
+    net.add_node("bottomhole", P=P_bh_Pa, T=289.0,
+                 elevation=ureg.Quantity(-1400.0, "ft"))
+    net.add_edge("line+well", "wellhead", "bottomhole", [flowline, well])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = net.solve(AS, mdot_init_kgs=mdot_kgs)
+    assert result["converged"]
+
+    P_wh = result["P_Pa"]["wellhead"]
+    mdot = result["mdot_kgs"]["line+well"]
+    print(f"[downhill-well] P_wellhead = {P_wh/6894.757:.3f} psia, "
+          f"P_bottomhole = {P_bh_Pa/6894.757:.3f} psia, "
+          f"mdot = {mdot:.6f} kg/s")
+    assert abs(mdot - mdot_kgs) < 1e-6
+    assert P_wh < P_bh_Pa           # gravity head exceeds friction
+    assert not caught, [str(w.message) for w in caught]
+
+    # Cross-check: forward walk from the solved wellhead state lands on
+    # the bottomhole spec.
+    _safe_update_PT(AS, P_wh, 300.0, T_c_cric, P_bar, T_c, P_c)
+    fs = FlowState(AS, mdot, A=flowline.inlet_area_si, z=0.0,
+                   T_cricondentherm=T_c_cric, P_cricondenbar=P_bar,
+                   T_critical=T_c, P_critical=P_c)
+    flowline.dP_dT(fs)
+    well.dP_dT(fs)
+    walk_err = abs(fs.P - P_bh_Pa) / P_bh_Pa
+    print(f"[downhill-well] forward-walk outlet err = {walk_err:.2e}")
+    assert walk_err < 1e-6
+
+    # Line_Segment.dmdot_dT on the well alone with P2 above P_in: inlet at
+    # the forward-walked well-inlet state, target = bottomhole spec.
+    _safe_update_PT(AS, P_wh, 300.0, T_c_cric, P_bar, T_c, P_c)
+    fs = FlowState(AS, mdot, A=flowline.inlet_area_si, z=0.0,
+                   T_cricondentherm=T_c_cric, P_cricondenbar=P_bar,
+                   T_critical=T_c, P_critical=P_c)
+    flowline.dP_dT(fs)
+    P_well_in = fs.P
+    assert P_bh_Pa > P_well_in
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        well.dmdot_dT(fs, P2=P_bh_Pa)
+    dmdot_err = abs(fs.mdot - mdot) / mdot
+    print(f"[downhill-well] Line_Segment.dmdot_dT mdot = {fs.mdot:.6f} kg/s "
+          f"(rel err {dmdot_err:.2e})")
+    assert dmdot_err < 1e-3
+
+
 if __name__ == "__main__":
     _test_single_segment_forward()
     print()
@@ -2076,3 +2182,5 @@ if __name__ == "__main__":
     _test_inverse_relief_from_junction()
     print()
     _test_inverse_connector_to_pspec()
+    print()
+    _test_downhill_injection_well()

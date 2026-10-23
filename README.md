@@ -1,5 +1,7 @@
 Copyright (c) 2026 Peter Maginot
+
 MIT License
+
 This software is not validated for use for design work. No professional engineering services are provided by this software.
 
 # Hydraulics
