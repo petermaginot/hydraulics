@@ -570,6 +570,7 @@ class Base_Line_Segment:
         name=None,
         downsample=False,
         elev_tol=0.0,
+        verbose=False,
     ):
         """Construct a segment by loading a profile from a CSV file.
 
@@ -620,6 +621,11 @@ class Base_Line_Segment:
                            the minimum elevation change required to retain
                            a slope-break point.  Only used when downsample
                            is not False.  Default 0.0 (disabled).
+            verbose      : bool.  If True, print a one-line summary of the
+                           loaded (and downsampled) profile.  Default False
+                           -- a network save file can hold dozens of
+                           CSV-backed segments, and one line per segment
+                           on every load buried real messages.
 
         Returns:
             Instance of the calling class (or subclass).
@@ -692,18 +698,20 @@ class Base_Line_Segment:
             n_before = len(rows)
             rows = downsample_profile(rows, max_step_m=max_step_m,
                                       elev_tol=elev_tol)
-            print(
-                f"  Downsampled profile: {n_before} → {len(rows)} points "
-                f"(max_step={max_step_m:.0f} m, elev_tol={elev_tol:.3f} m)"
-            )
+            if verbose:
+                print(
+                    f"  Downsampled profile: {n_before} -> {len(rows)} points "
+                    f"(max_step={max_step_m:.0f} m, elev_tol={elev_tol:.3f} m)"
+                )
 
-        total_dist_m = max(r[0] for r in rows)
-        net_elev_m   = rows[-1][1] - rows[0][1]
-        print(
-            f"  Profile loaded from '{csv_path}': {len(rows)} points, "
-            f"total distance = {total_dist_m:.2f} m, "
-            f"net elevation change = {net_elev_m:.4f} m  [mode={mode}]"
-        )
+        if verbose:
+            total_dist_m = max(r[0] for r in rows)
+            net_elev_m   = rows[-1][1] - rows[0][1]
+            print(
+                f"  Profile loaded from '{csv_path}': {len(rows)} points, "
+                f"total distance = {total_dist_m:.2f} m, "
+                f"net elevation change = {net_elev_m:.4f} m  [mode={mode}]"
+            )
 
         seg = cls(
             roughness=roughness,

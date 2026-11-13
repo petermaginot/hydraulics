@@ -118,7 +118,7 @@ def test_comp_hydraulics():
     print(f'outputs: P = {outlet_P}, T = {outlet_T}, Smass= {S_out}, velocity = {v_out}, Mach number = {Ma_out}')
 
 def test_compressible_line_segment_csv():
-    csv_path = os.path.join(os.path.dirname(__file__), "testprofile_crane.csv")
+    csv_path = os.path.join(os.path.dirname(__file__), "Pipe_profiles", "testprofile_crane.csv")
     roughness = ureg.Quantity(0.00015, "ft")
 
     seg = Compressible_Line_Segment.from_csv(csv_path, roughness=roughness, name='1')
@@ -269,7 +269,8 @@ def test_incompressible_cont():
     id_val = ureg.Quantity(4.026, "inch")
 
     segment = Incompressible_Line_Segment.from_csv(
-        csv_path="testprofile_ID_OD_WT.csv",
+        csv_path=os.path.join(os.path.dirname(__file__), "Pipe_profiles",
+                              "testprofile_ID_OD_WT.csv"),
         roughness=ureg.Quantity(0.00015, "ft"),
     )
 
@@ -315,7 +316,8 @@ def test_incompressible_csv_profile():
     )
 
     segment = Incompressible_Line_Segment.from_csv(
-        csv_path="testprofile_Dh_Flow_area.csv",
+        csv_path=os.path.join(os.path.dirname(__file__), "Pipe_profiles",
+                              "testprofile_Dh_Flow_area.csv"),
         roughness=ureg.Quantity(0.00015, "ft"),
     )
 
@@ -325,7 +327,8 @@ def test_incompressible_csv_profile():
     dP_total = segment.dP(fluid, flow_rate)
     print_results(fluid, segment, flow_rate, dP_total)
 
-    output_csv = "testprofile_Dh_Flow_area_pressure_profile.csv"
+    output_csv = os.path.join(os.path.dirname(__file__), "Pipe_profiles",
+                              "testprofile_Dh_Flow_area_pressure_profile.csv")
     export_pressure_profile(segment, fluid, flow_rate, output_csv, P0=P0)
 
 

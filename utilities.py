@@ -32,23 +32,25 @@ def phase_env():
     plt.savefig('methane-ethane.png')
 
 
-def gas_properties():
+def gas_properties(
+    P         = ureg.Quantity(3000, "psi"),      #Absoulute pressure, NOT GAUGE
+    T         = ureg.Quantity(300, "K"),
+    AS        = None,                            #CoolProp AbstractState; None -> default composition below
+    ID        = ureg.Quantity(8.125, "inch"),
+    flow_rate = ureg.Quantity(1000, "mscf/day"),
+    ):
     """Calculates basic gas properties for gas at a given pressure, temperature, and composition. Optionally can also take a line ID and flow rate to calculate velocity and Mach number"""
-    P    = ureg.Quantity(3000, "psi")   #Absoulute pressure, NOT GAUGE
-    T    = ureg.Quantity(300, "K")   
+    if AS is None:
+        AS = composition.define_composition(
+            y_Methane = 0.8,
+            y_Ethane = 0.11,
+            y_Propane=0.05,
+            y_n_Butane = 0.02,
+            y_CarbonDioxide= 0.02,
+            eos = "HEOS"
+            )
 
-    AS = composition.define_composition(
-        y_Methane = 0.8,
-        y_Ethane = 0.11,
-        y_Propane=0.05,
-        y_n_Butane = 0.02,
-        y_CarbonDioxide= 0.02,
-        eos = "HEOS"
-        )
-
-    ID    = ureg.Quantity(8.125, "inch")
     A    = math.pi * ID**2 / 4.0
-    flow_rate = ureg.Quantity(1000, "mscf/day")
 
     AS.update(CP.PT_INPUTS, P.to("Pa").magnitude, T.to("K").magnitude)
     rho_mass = ureg.Quantity(AS.rhomass(), "kg/m^3")
@@ -72,26 +74,29 @@ def gas_properties():
         )
 
 
-def amount_of_gas_static_line():
+def amount_of_gas_static_line(
+    P  = ureg.Quantity(1000, "psi"),       #Absoulute pressure, NOT GAUGE
+    T  = ureg.Quantity(300, "K"),
+    ID = ureg.Quantity(8.125, "inch"),
+    dL = ureg.Quantity(10000.0, "feet"),
+    AS = None,                             #CoolProp AbstractState; None -> default composition below
+    ):
     """
-    Calculates the amount of gas (molar/standard volume and mass) in a pipeline at a given pressure and temperature at static conditions. 
+    Calculates the amount of gas (molar/standard volume and mass) in a pipeline at a given pressure and temperature at static conditions.
     You can change the units in the print statements to whatever makes sense for your particular situation.
     Note that this calculation does not account for density changes due to elevation change or flowing pressure drop.
     """
+    if AS is None:
+        AS = composition.define_composition(
+            y_Methane = 0.9,
+            y_Ethane = 0.05,
+            y_Propane=0.02,
+            y_n_Butane = 0.01,
+            y_CarbonDioxide= 0.02,
+            eos = "HEOS"
+            )
 
-    P    = ureg.Quantity(1000, "psi")    #Absoulute pressure, NOT GAUGE
-    T    = ureg.Quantity(300, "K")   
-    ID    = ureg.Quantity(8.125, "inch")
-    A    = math.pi * ID**2 / 4.0
-    dL   = ureg.Quantity(10000.0,    "feet")
-    AS = composition.define_composition(
-        y_Methane = 0.9,
-        y_Ethane = 0.05,
-        y_Propane=0.02,
-        y_n_Butane = 0.01,
-        y_CarbonDioxide= 0.02,
-        eos = "HEOS"
-        )
+    A   = math.pi * ID**2 / 4.0
     AS.update(CP.PT_INPUTS, P.to("Pa").magnitude, T.to("K").magnitude)
     rho_mass = AS.rhomass()
     rho_molar = AS.rhomolar()
@@ -108,6 +113,17 @@ def amount_of_gas_static_line():
     print(f' Gas quantity = {moles_gas.to("mscf") }')
     
 
+def erosional_velocity(density = ureg.Quantity(62.3, "lb/ft^3"), 
+    C_factor =  ureg.Quantity(100.0, "(lb^(1/2))/(ft^(1/2)*s)")):
+    """Erosional velocity is often calculated with this formula, which originated in API RP 14E. This guideline is commonly used despite its flaws, 
+    and may in some cases be too conservative while in others not conservative enough.
+    
+    Defaults to C-factor of 100 sqrt(lb/(ft/s^2)), the conservative recommended value for continuous service in a corrosive flow environment.
+    C = 125 for intermittent service, and can be 150-250 for non-corrosive services. 
+    """
+    v_erosion = C_factor / density**0.5
+    return v_erosion
+
 if __name__ == "__main__":
     #amount_of_gas_static_line()
-    gas_properties()
+    erosional_velocity()

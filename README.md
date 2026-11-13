@@ -6,7 +6,7 @@ This software is not validated for use for design work. No professional engineer
 
 # Hydraulics
 
-This software performs hydraulic analysis of piping systems for both incompressible and compressible fluids. The general workflow is:
+This software performs single-phase hydraulic analysis of piping systems for both incompressible and compressible fluids. The general workflow is:
 
 1. Build the fluid conduit out of components (pipe segments with elevation profiles, bends, valves, and abrupt contractions/expansions).
 2. Set up the fluid properties — either via an `Incompressible_Fluid` instance (for liquids) or a CoolProp `AbstractState` (for gases/mixtures).
@@ -38,7 +38,7 @@ Non-circular cross-sections are supported by supplying `hydraulic_diameter` and 
 Convenience properties: `total_length_m`, `net_elevation_change_m`, `volume_m3`.
 
 ### `Base_Bend`
-Dimension storage for a rounded (non-mitred) pipe bend/elbow fitting. Stores the inner diameter, bend angle (degrees), and bend-radius-to-diameter ratio (e.g. 1.5 for a standard long-radius elbow). All values must be positive.
+Dimension storage for a rounded (non-mitered) pipe bend/elbow fitting. Stores the inner diameter, bend angle (degrees), and bend-radius-to-diameter ratio (e.g. 1.5 for a standard long-radius elbow). All values must be positive.
 
 ### `Base_Valve`
 Dimension storage for a valve fitting. Stores the pipe inner diameter and a pre-computed K-factor (resistance coefficient) referenced to the pipe velocity head. The K-factor is supplied at initialization rather than computed by the class, leaving the caller free to use whatever correlation or vendor data is appropriate for the valve type and position. `Di` must be positive and `K` must be `>= 0`. This pairs nicely with the fluids library's K factor correlations for valves, and you can call that library when you create a Valve class object.
@@ -135,7 +135,7 @@ Adds **`dP_dT(fs, isothermal=False, q_wall=0.0, mu=None, energy_tol=10.0, dPdL_r
 Optional arguments:
 - `isothermal` — hold temperature constant per slice (solves a simpler one-equation form).
 - `q_wall` — total heat input to the fluid over the entire segment [W], distributed uniformly per unit length. Ignored when `isothermal=True`.
-- `mu` — fixed viscosity in Pa·s; if `None`, CoolProp is queried each slice with a Lee-Gonzalez-Eakin fallback for EOS backends that don't support viscosity (e.g. Peng-Robinson).
+- `mu` — fixed viscosity in Pa·s; if `None`, CoolProp is queried each slice with a Lee-Gonzalez-Eakin fallback for equations of state that don't supply viscosity (e.g. Peng-Robinson).
 - `energy_tol`, `dPdL_rel_tol`, `Ma_change_tol`, `max_split_depth` — adaptive bisection tolerances forwarded into each slice: the per-slice stagnation-enthalpy residual (on the corrected state), the relative dP/dL change and the Mach-number change across the slice (both on the trial state), and the recursion-depth cap.
 - `correction_skip_rel_tol` — skips the Heun corrected-state flash when the correction is negligible relative to `(P_in, T_in)` (fires on near-stagnant slices, e.g. while the network LM solver probes tiny trial mdots), so those slices stay at a single flash.
 
@@ -230,7 +230,11 @@ All five take a `FlowState` as their first argument; `mdot`, `A`, and the phase-
   This function builds the phase envelope on a temporary abstract state so the working abstract state's internal solver state is not corrupted.  CoolProp's build_phase_envelope leaves the AbstractState at the last envelope point it visited; subsequent update() calls on the same object then fail unpredictably.
 
   The envelope tracer is fragile (some HEOS or Peng Robinson mixtures can fail to converge), so the critical-point query is wrapped separately.  When the envelope fails but the critical point succeeds, returns (None, None, T_critical, P_critical) -- callers can still use the critical point as a coarser phase hint via _safe_update_PT.
+
+  A trace takes ~10 s for a typical multicomponent gas, so results are cached in memory and on disk in `phase_limits.json` under `$HYDRAULICS_CACHE_DIR` (default `~/.cache/hydraulics/`), keyed on CoolProp version, component names and mole fractions. A new process (script run, GUI launch) reuses the envelope of any composition traced before. Delete the file to force a re-trace; an unwritable cache location is ignored silently.
 - **`_safe_update_PT(AS, P, T, ...)`** — wraps `AS.update(PT_INPUTS, ...)` with an explicit phase hint when the state is definitely outside the two-phase region. Bypasses CoolProp's internal phase-stability analysis, which can return false two-phase detections near the envelope for some mixtures. This function is dramatically faster and more reliable than using CoolProp's native abstract state update function when operating well outside of the two-phase region.
+
+  Below the cricondentherm (and cricondenbar) it classifies the state from the traced envelope (`_dew_bounds`): below the dew curve → gas hint; above the bubble / upper dew curve → liquid hint; inside the envelope or within 5 % of it (`_ENVELOPE_MARGIN`) → `RuntimeError` immediately, so standalone walks into the dome fail loudly (unhinted PR mixture flashes there returned a silent single-phase root, and near the bubble branch took ~9 s each). Inside `_metastable_gas_inside_envelope()` — used only around network-solver iterations — in-envelope states get the gas root instead, so trial steps can pass through the dome; the solver then warns if the converged state lies inside the envelope.
 
 ---
 
@@ -240,7 +244,7 @@ Helpers for building CoolProp `AbstractState` objects from component mole fracti
 
 - **`define_composition(y_Methane=..., y_Ethane=..., ..., eos="HEOS")`** — convenience constructor: pass mole fractions by component name (Methane, Ethane, Propane, n_Butane, IsoButane, n_Pentane, Isopentane, n_Hexane … n_Decane, Benzene, CarbonDioxide, Water, Nitrogen, Oxygen, Argon, Hydrogen, HydrogenSulfide). Components with `y_* > 0` are kept; the fractions are normalized to sum to 1. Returns an `AbstractState` configured with the chosen EOS (`HEOS` by default; `PR` is faster but doesn't support viscosity).
 
-- **`define_combination(AS_gas, AS_oil, AS_water, gas_rate, oil_rate, water_rate, eos="HEOS")`** — combine up to three single-phase `AbstractState` streams into one mixed `AbstractState` whose mole fractions reflect the molar-weighted average of all active streams. Streams with either `AS` or rate set to `None` are silently skipped; components present in more than one stream are merged by summing molar contributions before normalization. The returned `AbstractState` has not yet been updated to a `(P, T)` state.
+- **`define_combination(AS_gas, AS_oil, AS_water, gas_rate, oil_rate, water_rate, eos="HEOS")`** — combine up to three single-phase `AbstractState` streams into one mixed `AbstractState` whose mole fractions reflect the molar-weighted average of all active streams. Streams with either `AS` or rate set to `None`, or a rate of zero, are silently skipped; components present in more than one stream are merged by summing molar contributions before normalization. The returned `AbstractState` has not yet been updated to a `(P, T)` state.
 
 ---
 

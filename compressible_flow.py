@@ -95,7 +95,9 @@ downsample_profile(profile, max_step_m=1000.0, ...)
     spacing cap.  Returns a new profile list in the same 4-tuple format.
 """
 
+import contextlib
 import csv
+import json
 import math
 import os
 import warnings
@@ -115,7 +117,6 @@ from component_classes import (
     Base_CheckValve,
     Base_Orifice,
     downsample_profile,
-    ureg,
 )
 
 
@@ -272,6 +273,32 @@ def _sharp_area_change_K(A_in, A_out):
     return fluids.fittings.diffuser_sharp(Di1=Di_in, Di2=Di_out)
 
 
+def _profile_friction_terms(profile, roughness, mdot, mu):
+    """Yield (f_i * dL_i / D_h_i, area_i) for each slice of a Line_Segment
+    profile at mass flow `mdot` [kg/s] and constant viscosity `mu` [Pa*s].
+
+    Darcy f from the slice-inlet hydraulic diameter, with
+    Re_i = rho*v*D/mu = mdot*D_h_i / (area_i*mu) -- density cancels because
+    rho*v = mdot/area.  Degenerate slices (zero length, diameter, or area)
+    are skipped, as is the whole profile when mdot <= 0 (Re = 0).
+
+    Shared by the R7 predictive choke diagnostic (which sums f*dL/D) and
+    the network solver's initial-pressure seed (which weights each term by
+    1/area^2).
+    """
+    if mdot <= 0.0:
+        return
+    for i in range(len(profile) - 1):
+        dist_in,  _e_in,  D_h_in,  area_in  = profile[i]
+        dist_out = profile[i + 1][0]
+        dL_i = dist_out - dist_in
+        if dL_i <= 0.0 or D_h_in <= 0.0 or area_in <= 0.0:
+            continue
+        Re_i = mdot * D_h_in / (area_in * mu)
+        f_i  = fluids_friction_factor(Re=Re_i, eD=roughness / D_h_in)
+        yield f_i * dL_i / D_h_in, area_in
+
+
 def _line_segment_choke_diagnostic(fs, profile, roughness, isothermal, mu, name):
     """Cheap ideal-gas predictive choke check at the start of
     Line_Segment.dP_dT.  Emits a UserWarning if the segment is predicted
@@ -352,20 +379,13 @@ def _line_segment_choke_diagnostic(fs, profile, roughness, isothermal, mu, name)
         # compressible_pipe_segment's contract), else CoolProp/LGE.
         mu_in = mu if mu is not None else _viscosity_or_LGE(AS, T_in, rho_in)
 
-        # Cumulative f*L/D along the profile.  Inlet rho/mu held constant
-        # for the Re computation -- Re_i depends only on D_h_i since mdot
-        # is constant.
-        cum_fL_over_D = 0.0
-        for i in range(len(profile) - 1):
-            dist_in,  _e_in,  D_h_in,  area_in  = profile[i]
-            dist_out, _e_out, _D_h_out, _a_out  = profile[i + 1]
-            dL_i = dist_out - dist_in
-            if dL_i <= 0.0 or D_h_in <= 0.0 or area_in <= 0.0:
-                continue
-            v_i  = mdot / (rho_in * area_in)
-            Re_i = fluids_Reynolds(V=v_i, D=D_h_in, rho=rho_in, mu=mu_in)
-            f_i  = fluids_friction_factor(Re=Re_i, eD=roughness / D_h_in)
-            cum_fL_over_D += f_i * dL_i / D_h_in
+        # Cumulative f*L/D along the profile.  Inlet mu held constant for
+        # the Re computation -- Re_i depends only on D_h_i since mdot is
+        # constant.
+        cum_fL_over_D = sum(
+            fL_over_D for fL_over_D, _area in
+            _profile_friction_terms(profile, roughness, mdot, mu_in)
+        )
 
         if isothermal:
             kM2 = k * Ma_in * Ma_in   # = Ma_T^2
@@ -1495,21 +1515,29 @@ def viscosity_LGE(T, mol_wt, density):
     T = Temperature, degrees K
     mol_wt = gas molecular weight, kg/kmol
     density = kg/m^3
+    Returns viscosity in Pa*s.
 
-    Uses the pint library for unit conversion
+    Hot path (called once per pipe slice under cubic EOS backends), so the
+    unit conversions are plain float constants rather than pint -- the
+    CLAUDE.md "pint at boundaries" exception for hot paths.
     """
-    T = ureg.Quantity(T, "degK").to("degR").magnitude
-    density = ureg.Quantity(density, "kg/m^3").to("g/cm^3").magnitude
-    
-    #Temperature input to equation is in degrees R, density input is g/cm^3, returns centipoise. Good gravy those are some ridiculous units.
+    # Equation inputs: T in degrees R, density in g/cm^3; output in
+    # centipoise.  Good gravy those are some ridiculous units.
+    T = T * 1.8                  # K -> degR
+    density = density * 1.0e-3  # kg/m^3 -> g/cm^3
 
     x = 3.5+986/(T)+0.01*mol_wt
     k = (9.4+0.02*mol_wt)*((T)**1.5)/(209+19*mol_wt+T)
     y = 2.4 - 0.2 * x
-    
+
     mu = k * math.exp(x * density ** y)/10000.0
 
-    return ureg.Quantity(mu, "cP").to("Pa*s").magnitude
+    return mu * 1.0e-3           # cP -> Pa*s
+
+
+# Whether AS.viscosity() works, keyed on (backend name, fluid names).
+# Filled on first use by _viscosity_or_LGE.
+_VISCOSITY_SUPPORTED = {}
 
 
 def _viscosity_or_LGE(AS, T, rho):
@@ -1517,11 +1545,32 @@ def _viscosity_or_LGE(AS, T, rho):
 
     Centralizes the kg/mol -> kg/kmol unit conversion that viscosity_LGE
     requires (CoolProp's molar_mass() returns kg/mol; LGE wants kg/kmol).
+
+    Whether the backend supports viscosity at all is decided once per
+    (backend, fluids) and remembered in _VISCOSITY_SUPPORTED: under PR /
+    SRK every AS.viscosity() call raises, and raising + catching on every
+    pipe slice was a measurable share of the walk cost.  Trade-off: a
+    backend whose very first viscosity() call fails stays on LGE for the
+    rest of the session.  That is exact for the cubic backends (they never
+    support viscosity); a supported backend that fails at an odd state
+    later still falls back to LGE for that one call.  HEOS mixtures can
+    also return NaN instead of raising at isolated states (seen at ~700
+    psia / 46 F for a lean natural gas); that is treated the same way --
+    LGE for that call, backend still marked supported.
     """
-    try:
-        return AS.viscosity()
-    except Exception:
-        return viscosity_LGE(T, AS.molar_mass() * 1000.0, rho)
+    key = (AS.backend_name(), tuple(AS.fluid_names()))
+    supported = _VISCOSITY_SUPPORTED.get(key)
+    if supported is not False:
+        try:
+            mu = AS.viscosity()
+            if supported is None:
+                _VISCOSITY_SUPPORTED[key] = True
+            if math.isfinite(mu) and mu > 0.0:
+                return mu
+        except Exception:
+            if supported is None:
+                _VISCOSITY_SUPPORTED[key] = False
+    return viscosity_LGE(T, AS.molar_mass() * 1000.0, rho)
 
 
 # CoolProp integer phase codes returned by AbstractState.phase().
@@ -1572,22 +1621,43 @@ def _build_phase_limits(AS, verbose=False):
     whatever AS's backend), and a trace costs ~10+ s for a typical
     multicomponent gas.  Without the cache every Network.solve(), GUI
     re-run, and self-test rebuilt the same envelope from scratch.
+
+    The memo is also persisted to disk (see _phase_limits_cache_path), so
+    a fresh process -- a script run, a GUI launch, a batch job -- reuses
+    the envelope of any composition it has traced before.  The disk key
+    includes the CoolProp version, since an upgrade can change the HEOS
+    mixture parameters.  All-None results are stored too: a failed trace
+    is just as deterministic, and just as slow, as a successful one.
+
+    Besides the four limits, the traced envelope itself is kept (in memory
+    and on disk) as a per-temperature table of its pressure crossings --
+    see _dew_bounds.  _safe_update_PT uses it to phase-hint, or refuse,
+    states below the cricondentherm, which the four limits alone cannot
+    classify.
     """
-    key = (tuple(AS.fluid_names()),
-           tuple(round(x, 12) for x in AS.get_mole_fractions()))
+    key = _phase_limits_key(AS)
     if key in _PHASE_LIMITS_CACHE:
         return _PHASE_LIMITS_CACHE[key]
+    on_disk = _load_phase_limits_from_disk()
+    if key in on_disk:
+        limits, envelope = on_disk[key]
+        _PHASE_LIMITS_CACHE[key] = limits
+        if envelope is not None:
+            _DEW_TABLES[key] = _dew_table(*envelope)
+        return limits
 
     AS_tmp = AbstractState("HEOS", "&".join(AS.fluid_names()))
     AS_tmp.set_mole_fractions(list(AS.get_mole_fractions()))
     if verbose:
         msg = str('Building phase limits - this can take a while')
         print(msg, end='\r')
+    envelope = None
     try:
         AS_tmp.build_phase_envelope("")
         PE = AS_tmp.get_phase_envelope_data()
         T_cric = max(PE.T)
         P_bar  = max(PE.p)
+        envelope = ([float(x) for x in PE.T], [float(x) for x in PE.p])
     except Exception:
         T_cric, P_bar = None, None
 
@@ -1601,11 +1671,205 @@ def _build_phase_limits(AS, verbose=False):
         print(f" "*len(msg), end="\r")
 
     _PHASE_LIMITS_CACHE[key] = (T_cric, P_bar, T_c, P_c)
+    if envelope is not None:
+        _DEW_TABLES[key] = _dew_table(*envelope)
+    _save_phase_limits_to_disk(key, (T_cric, P_bar, T_c, P_c), envelope)
     return T_cric, P_bar, T_c, P_c
 
 
-# Memo for _build_phase_limits, keyed on (component names, mole fractions).
+# Memo for _build_phase_limits, keyed by _phase_limits_key().
 _PHASE_LIMITS_CACHE = {}
+
+# Per-composition envelope crossing tables (see _dew_table), same keys.
+_DEW_TABLES = {}
+
+_COOLPROP_VERSION = CP.get_global_param_string("version")
+
+
+def _phase_limits_key(AS):
+    """Cache key for _build_phase_limits: cache format version, CoolProp
+    version, the HEOS backend the envelope is always traced on, component
+    names, and mole fractions rounded to 1e-12.  A string so it doubles as
+    a JSON key.  Also computed by _dew_bounds on every flash below the
+    cricondentherm (~1 us)."""
+    fractions = ",".join(repr(round(x, 12)) for x in AS.get_mole_fractions())
+    return (f"v2|CoolProp {_COOLPROP_VERSION}|HEOS|"
+            f"{'&'.join(AS.fluid_names())}|{fractions}")
+
+
+# Number of temperature grid points in a dew table.
+_DEW_TABLE_POINTS = 500
+
+# Relative pressure margin around the traced envelope inside which
+# _safe_update_PT refuses a state below the cricondentherm.  Covers
+# linear interpolation of the traced curve and the HEOS-traced vs. working-
+# backend envelope mismatch (PR vs HEOS dew pressures agree to ~2.5 % at
+# 230-265 K, ~5 % on the low-pressure dew branch at 200 K, for a typical
+# pipeline gas).
+_ENVELOPE_MARGIN = 0.05
+
+
+def _dew_table(T_pts, P_pts):
+    """Tabulate the traced phase envelope as pressure crossings vs. T.
+
+    CoolProp traces the envelope as one polyline in (T, P): up the dew
+    branch from ~100 Pa, over the cricondentherm and cricondenbar, and
+    down the bubble branch.  At a temperature below the cricondentherm the
+    polyline is crossed (typically) twice: the lower dew pressure P_low,
+    and the upper retrograde-dew / bubble pressure P_high.  Between them
+    the mixture is two-phase; below P_low it is gas; above P_high it is
+    dense / liquid.
+
+    Colder than the start of the traced dew branch (~140 K for a pipeline
+    gas) only the bubble branch is crossed: the dew pressure there is
+    below the trace's ~100 Pa starting pressure, so everything below the
+    bubble pressure counts as two-phase and P_low is tabulated as 0.
+
+    Returns (T0, dT, P_low, P_high): a uniform grid from the coldest traced
+    point to the cricondentherm, with P_low[i] / P_high[i] the smallest /
+    largest crossing at T0 + i*dT (log-pressure interpolation along each
+    polyline segment), P_low[i] = 0 where only one crossing exists, or
+    None where there are none.
+    """
+    T_arr = np.asarray(T_pts, dtype=float)
+    lnP = np.log(np.asarray(P_pts, dtype=float))
+    T0, T1 = float(T_arr.min()), float(T_arr.max())
+    dT = (T1 - T0) / (_DEW_TABLE_POINTS - 1)
+    Ta, Tb = T_arr[:-1], T_arr[1:]
+    P_low, P_high = [], []
+    for i in range(_DEW_TABLE_POINTS):
+        T = T0 + i * dT
+        on_seg = ((Ta - T) * (Tb - T) <= 0.0) & (Ta != Tb)
+        f = (T - Ta[on_seg]) / (Tb[on_seg] - Ta[on_seg])
+        crossings = np.exp(lnP[:-1][on_seg] + f * (lnP[1:][on_seg] - lnP[:-1][on_seg]))
+        if len(crossings) >= 2:
+            P_low.append(float(crossings.min()))
+            P_high.append(float(crossings.max()))
+        elif len(crossings) == 1:
+            P_low.append(0.0)
+            P_high.append(float(crossings[0]))
+        else:
+            P_low.append(None)
+            P_high.append(None)
+    return T0, dT, P_low, P_high
+
+
+# While > 0, _safe_update_PT gives a state inside the two-phase envelope
+# the (metastable) gas root instead of refusing it.  Raised only by
+# _metastable_gas_inside_envelope(), around a network solver's iterations.
+_METASTABLE_DEPTH = 0
+
+
+@contextlib.contextmanager
+def _metastable_gas_inside_envelope():
+    """Inside this block, _safe_update_PT hints the gas root for states
+    inside the two-phase envelope instead of refusing them.
+
+    For network iterations only.  A trial step routinely passes through
+    states inside the dome on its way to a single-phase answer; refusing
+    them leaves the trust region a wall with no gradient (on the Karnes
+    model the 50 % continuation stage then stalled at residual 0.016 where
+    it had converged to 1e-11 before).  The gas root is the smooth
+    continuation of the gas branch -- exactly what an unhinted Peng-
+    Robinson flash returned there all along, only fast.  The solver checks
+    the converged state against the envelope afterwards (outside this
+    block), so a solution that really lies inside the dome is still
+    reported.  Not thread-safe (a module-level counter); this package is
+    single-threaded.
+    """
+    global _METASTABLE_DEPTH
+    _METASTABLE_DEPTH += 1
+    try:
+        yield
+    finally:
+        _METASTABLE_DEPTH -= 1
+
+
+def _inside_envelope(AS, P, T):
+    """True iff (P, T) lies strictly inside the traced two-phase envelope
+    of AS's composition (no margin).  False when no envelope table exists
+    or T is outside its range."""
+    bounds = _dew_bounds(AS, T)
+    return bounds is not None and bounds[0] < P < bounds[1]
+
+
+def _dew_bounds(AS, T):
+    """(P_low, P_high) envelope crossings [Pa] at temperature T for AS's
+    composition, interpolated from its dew table, or None when no table
+    exists (envelope never traced, or trace failed) or T is outside the
+    tabulated two-crossing range."""
+    table = _DEW_TABLES.get(_phase_limits_key(AS))
+    if table is None:
+        return None
+    T0, dT, P_low, P_high = table
+    k = (T - T0) / dT
+    if not (0.0 <= k <= len(P_low) - 1):
+        return None
+    i = min(int(k), len(P_low) - 2)
+    if P_low[i] is None or P_low[i + 1] is None:
+        return None
+    f = k - i
+    return (P_low[i] + f * (P_low[i + 1] - P_low[i]),
+            P_high[i] + f * (P_high[i + 1] - P_high[i]))
+
+
+def _phase_limits_cache_path():
+    """On-disk phase-limits cache: $HYDRAULICS_CACHE_DIR/phase_limits.json,
+    defaulting to ~/.cache/hydraulics/phase_limits.json."""
+    root = (os.environ.get("HYDRAULICS_CACHE_DIR")
+            or os.path.join(os.path.expanduser("~"), ".cache", "hydraulics"))
+    return os.path.join(root, "phase_limits.json")
+
+
+def _load_phase_limits_from_disk():
+    """Read the on-disk cache as {key: (limits, envelope)} with limits =
+    (T_cric, P_bar, T_c, P_c) and envelope = (T_list, P_list) or None.  A
+    missing or unreadable file is an empty cache, never an error -- the
+    cache is only an optimization.  Entries in any older format are
+    skipped (their keys lack the current "v2|" prefix anyway)."""
+    try:
+        with open(_phase_limits_cache_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k, v in data.items():
+        if not (isinstance(v, dict) and isinstance(v.get("limits"), list)
+                and len(v["limits"]) == 4):
+            continue
+        env = v.get("envelope")
+        envelope = (tuple(env["T"]), tuple(env["p"])) if env else None
+        out[k] = (tuple(v["limits"]), envelope)
+    return out
+
+
+def _save_phase_limits_to_disk(key, limits, envelope):
+    """Add one entry to the on-disk cache.  Re-reads the file first so
+    entries written by other processes are kept, and writes via a temp
+    file + os.replace so a concurrent reader never sees a partial file.
+    Any failure (read-only home, permissions, ...) is silently ignored."""
+    path = _phase_limits_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = {
+            k: {"limits": list(lim),
+                "envelope": None if env is None else
+                {"T": list(env[0]), "p": list(env[1])}}
+            for k, (lim, env) in _load_phase_limits_from_disk().items()
+        }
+        data[key] = {
+            "limits": [None if x is None else float(x) for x in limits],
+            "envelope": None if envelope is None else
+            {"T": list(envelope[0]), "p": list(envelope[1])},
+        }
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
@@ -1623,9 +1887,33 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
       T > T_cricondentherm, P > P_critical  → iphase_supercritical
       T > T_cricondentherm, P <= P_critical → iphase_supercritical_gas
       P > P_cricondenbar                    → iphase_supercritical
+      below both, envelope table available (see _dew_bounds):
+        P > P_high * (1 + margin)           → iphase_liquid
+        P < P_low  * (1 - margin)           → iphase_gas
+        otherwise                           → RuntimeError (two-phase, or
+                                              too close to call) -- or
+                                              iphase_gas (metastable root)
+                                              inside a network solver's
+                                              iterations, see
+                                              _metastable_gas_inside_envelope
       T > T_critical, P > P_critical        → iphase_supercritical    (fallback)
       T > T_critical, P <= P_critical       → iphase_supercritical_gas (fallback)
       otherwise                             → no hint; CoolProp determines phase
+
+    The envelope rule exists because an unhinted flash below the
+    cricondentherm can be pathologically slow: a Peng-Robinson mixture
+    state near the bubble branch (e.g. 1 MPa / 150 K for a pipeline gas)
+    took ~9 s per PT flash, and a network solve whose trial step parked a
+    node there hung for 10+ minutes.  Elsewhere below the cricondentherm
+    the unhinted PR flash is fast but returns a single-phase root even
+    inside the dome.  The hinted flashes give the identical root where the
+    state is genuinely single-phase.  A state inside the envelope (or
+    within _ENVELOPE_MARGIN of it) is refused outright with the same
+    RuntimeError a failed flash raises -- this module is single-phase only
+    -- except during network iterations, which get the metastable gas root
+    instead (see _metastable_gas_inside_envelope).  The envelope is traced
+    on HEOS whatever AS's backend; the margin absorbs the few-percent
+    difference.
 
     The two trailing fallback rules apply only when T_cricondentherm /
     P_cricondenbar are unavailable (e.g. the envelope tracer failed for the
@@ -1655,6 +1943,20 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
             phase = CP.iphase_supercritical_gas
     elif P_cricondenbar is not None and P > P_cricondenbar:
         phase = CP.iphase_supercritical
+    elif (T_cricondentherm is not None
+          and (bounds := _dew_bounds(AS, T)) is not None):
+        P_low, P_high = bounds
+        if P > P_high * (1.0 + _ENVELOPE_MARGIN):
+            phase = CP.iphase_liquid
+        elif P < P_low * (1.0 - _ENVELOPE_MARGIN) or _METASTABLE_DEPTH:
+            phase = CP.iphase_gas
+        else:
+            raise RuntimeError(
+                f"CoolProp PT update refused at P={P:.4g} Pa, T={T:.4g} K: "
+                f"inside (or within {_ENVELOPE_MARGIN:.0%} of) the two-phase "
+                f"envelope, which spans {P_low:.4g}-{P_high:.4g} Pa at this "
+                f"temperature (T_cricondentherm={T_cricondentherm:.4g} K)"
+            )
     elif (
         T_cricondentherm is None
         and P_cricondenbar is None

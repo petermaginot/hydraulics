@@ -63,7 +63,7 @@
           "roughness_m": 4.571999999999999e-05,
           "noncircular": false,
           "k_wall": null,
-          "csv_path": "C:\\Users\\peter\\Documents\\repo\\hydraulics\\testprofile_ID_OD_WT.csv"
+          "csv_path": "../Pipe_profiles/testprofile_ID_OD_WT.csv"
         }
       ]
     },
@@ -78,7 +78,7 @@
           "roughness_m": 4.571999999999999e-05,
           "noncircular": false,
           "k_wall": null,
-          "csv_path": "C:/Users/peter/Documents/repo/hydraulics/testprofile_ID_OD_WT.csv"
+          "csv_path": "../Pipe_profiles/testprofile_ID_OD_WT.csv"
         }
       ]
     },
@@ -93,7 +93,7 @@
           "roughness_m": 4.571999999999999e-05,
           "noncircular": false,
           "k_wall": null,
-          "csv_path": "C:\\Users\\peter\\Documents\\repo\\hydraulics\\testprofile_ID_OD_WT.csv"
+          "csv_path": "../Pipe_profiles/testprofile_ID_OD_WT.csv"
         },
         {
           "kind": "valve",
@@ -219,7 +219,7 @@
           "dz_unit": "ft",
           "rough_str": "0.00015",
           "rough_unit": "ft",
-          "csv_path": "testprofile_ID_OD_WT.csv"
+          "csv_path": "../Pipe_profiles/testprofile_ID_OD_WT.csv"
         }
       },
       {
@@ -244,7 +244,7 @@
           "dz_unit": "ft",
           "rough_str": "0.00015",
           "rough_unit": "ft",
-          "csv_path": "testprofile_ID_OD_WT.csv"
+          "csv_path": "../Pipe_profiles/testprofile_ID_OD_WT.csv"
         }
       },
       {
@@ -314,7 +314,7 @@
           "dz_unit": "ft",
           "rough_str": "0.00015",
           "rough_unit": "ft",
-          "csv_path": "testprofile_ID_OD_WT.csv"
+          "csv_path": "../Pipe_profiles/testprofile_ID_OD_WT.csv"
         }
       },
       {

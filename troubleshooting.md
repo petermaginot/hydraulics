@@ -56,7 +56,9 @@ Most common causes, in order:
 - **Compressible junction-network initial guess.**  A uniform scalar
   `mdot_init_kgs` is mass-imbalanced at any junction with unequal in/out
   edge counts; the solver can stall at the trivial all-zero-flow
-  attractor.  Re-solve with a per-edge `dict {edge_name: kg/s}` guess
+  attractor.  Leave `mdot_init_kgs` (and `P_init`) at their `None`
+  defaults -- the solver then builds a mass-balanced start from an
+  ideal-gas network solve -- or pass a per-edge `dict {edge_name: kg/s}`
   that satisfies mass balance at every junction.
 - **Genuine physical infeasibility.**  Trying to drive 1000 BBL/D
   through a fully-closed valve, or pumping uphill with insufficient
@@ -66,6 +68,55 @@ Most common causes, in order:
   update inside the dome; the slice splitter exhausts its budget and the
   walk returns the penalty `P = 1 Pa` sentinel.  Check the inlet (P, T):
   near the saturation line, the solver is fragile.
+
+### Compressible: a large network solves slowly, or the direct solve fails
+
+Read `result["solve_stats"]` (or re-solve with `verbose=True`): one entry
+per stage with `nfev`, `njev`, wall time and final residual norm, plus
+edge-walk cache hits / misses.
+
+- **Stages show `continuation 25% / 50% / 100%`.**  The direct attempt
+  failed or stalled (status `-2` = stall exit) and the built-in rate
+  continuation took over.  Usually a poor start: passing a scalar
+  `P_init` or `mdot_init_kgs` overrides the automatic ideal-gas network
+  seed.  Drop them, or supply `{node: P}` / `{edge: kg/s}` dicts that are
+  close to the answer.
+- **Many iterations from a good start.**  `sparse_jacobian=True` swaps
+  the exact trust-region subproblem for `lsmr`, which took 228
+  iterations (91 s) against the dense default's 5 (4.8 s) on the Karnes
+  gathering model; keep the dense default unless the network has
+  several hundred nodes.
+- **`infeasible_evals` > 0.**  Trial states the flash couldn't evaluate
+  at all (no gas root deep inside the two-phase envelope, or an extreme
+  trial state); each was rejected as a bad step.  A few are harmless; if
+  the solve also failed, the start is probably far off -- see the first
+  bullet.
+- **Low cache hit rate.**  Expected only during continuation stage
+  changes (the cache is cleared per stage); otherwise hits should
+  outnumber misses by 10x or more.
+- **The first solve in a new process is ~10 s slower.**  That is the
+  phase-envelope trace; it is cached on disk for the next process (see
+  README, `_build_phase_limits`).
+
+### Compressible: "node(s) ... lie inside the two-phase envelope at the solution"
+
+The converged state at those nodes is inside the traced phase envelope,
+so the single-phase results there are not valid.  During the iterations
+the solver deliberately lets trial states pass through the dome on the
+gas root (`_metastable_gas_inside_envelope`), so a solve can converge
+there; this warning is the check that catches it.  Raise the operating
+temperature or pressure margin, or treat that part of the system with a
+multiphase tool.  The envelope is traced with HEOS whatever the working
+backend, so states within a few percent of the dew curve are judgement
+calls.
+
+### Compressible: "edge(s) could not be re-walked at the converged state"
+
+The post-convergence readout walk (which fills `component_outlet_PT`)
+failed on those edges -- typically a choked or two-phase state at the
+converged flow, or a solve that stopped on a tolerance short of a true
+root.  The listed error says which.  `component_outlet_PT` for those edges
+is partial (the remaining components are stamped with the failure state).
 
 ### A junction's mass balance doesn't close
 

@@ -35,7 +35,7 @@ def define_combination(
 
     Streams where both the AbstractState and rate are non-None are treated as
     active.  A stream is silently skipped if either its AbstractState or its
-    rate is None.  At least one stream must be active.
+    rate is None, or if its rate is zero.  At least one stream must be active.
 
     Components that appear in more than one stream (e.g., n-Butane in both gas
     and oil) are merged by summing their molar contributions before
@@ -61,8 +61,8 @@ def define_combination(
         yet -- call AS.update(CP.PT_INPUTS, P, T) before querying properties.
 
     Raises:
-        ValueError : if no active streams are present, or if any active stream
-                     has a non-positive rate.
+        ValueError : if no stream has a positive rate, or if any stream has a
+                     negative rate.
     """
     # Build a list of (AbstractState, rate) pairs for active streams only.
     streams = []
@@ -71,11 +71,11 @@ def define_combination(
         ("oil",   AS_oil,   oil_rate),
         ("water", AS_water, water_rate),
     ]:
-        if AS is None or rate is None:
-            continue  # silently skip absent streams
-        if rate <= 0.0:
+        if AS is None or rate is None or rate == 0.0:
+            continue  # silently skip absent / zero-rate streams
+        if rate < 0.0:
             raise ValueError(
-                f"define_combination: {label}_rate must be positive "
+                f"define_combination: {label}_rate must be non-negative "
                 f"(received {rate})."
             )
         streams.append((AS, rate))
@@ -83,7 +83,7 @@ def define_combination(
     if not streams:
         raise ValueError(
             "define_combination: at least one stream (gas, oil, or water) "
-            "must be provided with a non-None AbstractState and rate."
+            "must be provided with a non-None AbstractState and a positive rate."
         )
 
     # Accumulate molar contributions from each stream into a dict keyed by
@@ -96,6 +96,10 @@ def define_combination(
 
         for name, frac in zip(names, fractions):
             contribution[name] = contribution.get(name, 0.0) + frac * rate
+
+    # Drop components with no contribution -- zero-fraction components in a
+    # HEOS mixture add cost and can make CoolProp fail.
+    contribution = {n: m for n, m in contribution.items() if m > 0.0}
 
     # Normalize so that mole fractions sum to exactly 1.0.
     total_moles = sum(contribution.values())
@@ -113,10 +117,10 @@ def define_combination(
 def test_define_combination():
     AS_gas = define_composition(
         y_Methane = 0.9,
-        y_Ethane = 0.05,
-        y_Propane=0.02,
-        y_n_Butane = 0.01,
-        y_CarbonDioxide= 0.02,
+        y_Ethane = 0.074,
+        y_Propane=0.005,
+        y_n_Butane = 0.00,
+        y_CarbonDioxide= 0.01,
         eos = "HEOS"
         )
     AS_oil = define_composition(
@@ -136,9 +140,9 @@ def test_define_combination():
     AS_oil.update(CP.PT_INPUTS, 101325, 288.7)
     AS_water.update(CP.PT_INPUTS, 101325, 288.7)
 
-    gas_rate   = ureg.Quantity(3813,  "mscf").to("mol").magnitude
-    oil_rate   = ureg.Quantity(148.0, "oil_bbl").to("m^3").magnitude * AS_oil.rhomolar()
-    water_rate = ureg.Quantity(119.0, "oil_bbl").to("m^3").magnitude * AS_water.rhomolar()
+    gas_rate   = ureg.Quantity(1000,  "mscf").to("mol").magnitude
+    oil_rate   = ureg.Quantity(0, "oil_bbl").to("m^3").magnitude * AS_oil.rhomolar()
+    water_rate = ureg.Quantity(100, "oil_bbl").to("m^3").magnitude * AS_water.rhomolar()
 
     AS_combined = define_combination(
         AS_gas    = AS_gas,
@@ -150,11 +154,43 @@ def test_define_combination():
         eos       = "HEOS",
     )
 
-    AS_combined.update(CP.PT_INPUTS, 1*101325, 300)
+    AS_combined.update(CP.PT_INPUTS, 388*101325/14.696, 283)
 
-    print(AS_combined.Q())
+    Q = AS_combined.Q()
+    print(f"Vapor quality (molar): {Q}")
 
-    
+    # mole_fractions_vapor() is only meaningful inside the two-phase region;
+    # CoolProp reports Q outside [0, 1] for single-phase states.
+    if 0.0 < Q < 1.0:
+        print("Vapor phase composition (mole fraction):")
+        for name, y in zip(AS_combined.fluid_names(), AS_combined.mole_fractions_vapor()):
+            print(f"  {name:<16s} {y:.6f}")
+    else:
+        print("Combined stream is single-phase -- no separate vapor composition.")
+
+    # Water content of the gas vs. pressure at the same temperature.
+    # lb water / MMscf gas = y_H2O(vapor) * (mol gas per MMscf) * M_water.
+    T_table      = 273.15+15.56                                      # K
+    P_atm_psi    = 14.696
+    mol_per_mmscf = ureg.Quantity(1, "mmscf").to("mol").magnitude
+    M_water      = CP.PropsSI("M", "Water")                     # kg/mol
+    i_water      = AS_combined.fluid_names().index("Water")
+
+    print(f"\nWater content of gas at T = {T_table} K")
+    print(f"{'P (psig)':>9s} {'Quality':>9s} {'y_H2O':>11s} {'lb/MMscf':>9s}")
+    for P_psig in range(190, 970, 10):
+        P_Pa = ureg.Quantity(P_psig + P_atm_psi, "psi").to("Pa").magnitude
+        AS_combined.update(CP.PT_INPUTS, P_Pa, T_table)
+        Q = AS_combined.Q()
+        if not 0.0 < Q < 1.0:
+            print(f"{P_psig:>9d}  single-phase -- no free water")
+            continue
+        y_water  = AS_combined.mole_fractions_vapor()[i_water]
+        lb_mmscf = ureg.Quantity(y_water * mol_per_mmscf * M_water, "kg").to("lb").magnitude
+        print(f"{P_psig:>9d} {Q:>9.4f} {y_water:>11.6f} {lb_mmscf:>9.2f}")
+
+
+
 def define_composition(
     # --- USER INPUTS (Mole Fractions) ---
     y_Methane         = 0.0,
@@ -363,5 +399,5 @@ def calc_viscosity():
     print(AS.rhomolar())
 
 if __name__ == "__main__":
-    calc_viscosity()
-    # test_define_combination()
+    # calc_viscosity()
+    test_define_combination()

@@ -310,6 +310,9 @@ feedback in the denominator strengthens nonlinearly as the gas expands.
         * **`P_target >= P_in_trial`** (transient infeasibility during
           LM): subsonic flow cannot reduce pressure to that target;
           returns `mdot_solved = 0` plus a once-per-solve UserWarning.
+          This guard ignores elevation head, so edges with a downhill
+          leg are never dispatched inverse-mode (see network.md,
+          "Pressure-driven (inverse-mode) edge dispatch").
         * **ChokedFlowError from `component.dmdot_dT` or the inner
           brentq**: clamps `mdot_solved = exc.mdot_choked`, leaves AS at
           the choked outlet state, returns normally.  The Newton then
@@ -1030,6 +1033,333 @@ Possible follow-up: the phase hint is unavailable below the
 cricondentherm, so any other solver path that probes cold states will hit
 the same ~15 s flashes. Storing the envelope's dew curve and hinting
 "gas" when P < P_dew(T) would close that gap generally.
+✅ **Done (2026-10-23), see §5 follow-up 2:** `_safe_update_PT` now
+classifies every state below the cricondentherm from the traced envelope
+(gas hint / liquid hint / immediate refusal).
+
+---
+
+## 5. `Compressible_Network.solve` speed on large looped networks — R5.1–R5.7 ✅ DONE
+
+**Status (2026-10-23).** R5.1–R5.7 are in the library. On the Karnes model
+`net.solve(AS)` with **no guesses at all** now converges directly in
+**4.7 s** (5 iterations, 885 residual evaluations, 0 warnings; node
+pressures within 4.9e-4 psi of the 62-min run), against 62 min before
+and 106 s for the best monkeypatched benchmark below. The pre-existing
+compressible self-tests went from ~45 s to ~9 s (most of the old time
+was phase-envelope traces, now disk-cached). Two departures from the
+recommendations, both measured on Karnes:
+
+- **R5.4 uses linear theory, not a spanning-tree march.** The tree
+  version (shortest-path tree from the P-spec node, 1 % flow on chords,
+  isothermal step per tree edge) seeded pressures **~480 psi** above a
+  40–134 psig answer: on parallel-trunk loops a tree routes each loop's
+  flow down one trunk, roughly doubling it, and the P² drop compounds
+  along long tree paths. The direct solve from that start probed a
+  two-phase trial state and crashed (see follow-up 2). The replacement,
+  `_linear_theory_guess`, solves the same ideal-gas isothermal edge law
+  over the whole network: `u = P²`, `ṁ_e = c_e·(u_from − u_to − h_e)`
+  re-linearized ≤ 30 times. Median seed error 0.18 psi (worst 1.0 psi),
+  every edge flow within 0.03 MMSCFD, in 0.02 s.
+- **R5.3's sparse Jacobian is opt-in (`sparse_jacobian=True`), not the
+  default.** Supplying `jac_sparsity` forces scipy's `lsmr`
+  trust-region subproblem, which converged linearly from the good
+  start: 228 iterations / 91 s (103 s with `regularize=False`) against
+  5 iterations / 4.8 s for the dense exact subproblem. With the R5.2
+  walk memo a dense FD column re-walks only the edges its unknown
+  touches (65,915 cache hits vs 1,345 misses), so dense is cheap. The
+  benchmark's preference for sparse came from the 40–130 psi-off start.
+
+Also: `from_csv(verbose=False)`; the downsample message lost a non-ASCII
+arrow that crashed cp1252 consoles; `_profile_friction_terms` is shared by
+the R7 diagnostic and the seed. Tests: `_test_looped_gathering_defaults`,
+`_test_continuation_always`, `_test_phase_limits_disk_cache`,
+`_test_phase_hint_below_cricondentherm`.
+
+**Follow-ups found along the way:**
+1. **R5.8 / R5.9 are probably unnecessary now**; revisit only if a much
+   larger network is slow. With the dense default, per-evaluation
+   node-balance flashes grow as nodes², which is where `sparse_jacobian=True`
+   or R5.8 would start to pay.
+2. ✅ **Cold trial states: slow flashes, then a crash — fixed.** The
+   poor-start Karnes run (the exact call `build_and_solve.py` makes,
+   with a scalar `P_init` overriding the seed) exercised the stall exit
+   (fired after 21 Jacobians at norm 0.86) and the continuation (25 % and
+   50 % stages converged in 12 s and 8 s), but the 100 % stage **hung
+   10+ minutes**. Stack dumps showed a trial node state below the
+   cricondentherm, where `_safe_update_PT` had no phase hint: an
+   unhinted PR mixture flash near the bubble branch takes **~9 s** (1 MPa
+   / 150 K), and a walk does one per slice. (Elsewhere below the
+   cricondentherm the unhinted PR flash is instant but returns a
+   single-phase root even inside the dome.) Two fixes:
+   - **Dew-curve phase hint** (closes the §4 follow-up). The traced
+     envelope polyline is kept, memoized and disk-cached with the four
+     limits, and tabulated as per-T crossings (`_dew_table`,
+     `_dew_bounds`). Below the cricondentherm: P < P_low·0.95 → gas
+     hint; P > P_high·1.05 → liquid hint; otherwise refuse with
+     `RuntimeError` at once. HEOS-traced vs PR dew pressures differ by
+     ≤ ~5 %, hence the margin. Worst flash on an 80–310 K × 10 kPa–9 MPa
+     grid: < 0.1 ms.
+   - **Residual-level guard.** With the hint alone the same run then
+     *crashed*: a refused node state (0.53 MPa / 228.6 K) was re-flashed
+     unguarded by `walk_edge`'s penalty handler. `residuals()` now turns
+     any escaping `RuntimeError` / `ValueError` into a constant penalty
+     vector that the trust region rejects
+     (`solve_stats["infeasible_evals"]`), and `_linear_theory_guess`
+     falls back to ideal gas if its reference state is unflashable.
+   - **Metastable gas root during iterations.** With hint + guard the run
+     no longer crashed but no longer converged either: refusing
+     in-envelope states is a wall with no gradient, and the 50 % stage
+     stalled at residual 0.016 (26 infeasible evaluations) where it had
+     converged to 1e-11 when PR silently returned its gas root there.
+     The solver now runs its stages inside
+     `_metastable_gas_inside_envelope()`, which hints the gas root for
+     in-envelope states (fast, and the same root PR gave before); outside
+     it, standalone walks still refuse them. Post-solve, nodes inside the
+     envelope and edges the readout walk cannot re-walk are warned about.
+     Result: the poor-start run converges in **64 s** (stall exit, then
+     25 / 50 / 100 % in 14 / 10 / 12 s, 0 infeasible evaluations, within
+     4.9e-4 psi of the 62-min run).
+3. **`T_critical = P_critical = None`** for the Karnes gas — and also for
+   a plain 95/5 methane/ethane HEOS mixture, so it is the HEOS
+   mixture critical-point query failing generally, not a PR issue.
+   Harmless while the cricondentherm/cricondenbar are available.
+4. **Zero-flow dead-leg junctions report an arbitrary T.** A junction
+   reachable only through edges carrying ~0 flow has a degenerate energy
+   balance (every term × |ṁ| ≈ 0); `_test_check_valve_junction_sealed`'s
+   `J2` came out 3.7 K before this work and 605 K after. The sealed-CV
+   indeterminacy warning doesn't cover it because the node is not
+   behind a sealed seat.
+5. ✅ Stale `testprofile_*.csv` paths (pre-`Pipe_profiles/` move, commit
+   bc3724a) fixed in `examples.py` (4), `parallel.py` (2) and three save
+   files (`Multiloop_w_valve`, `downsample_test`, `downsample_test2`),
+   which now use `../Pipe_profiles/...` relative to the save file.
+   Still open: both `downsample_test*.hydnet.json` are incompressible
+   networks with `Q_ext` in `mmscf/day`, which the incompressible solver
+   rejects at solve time.
+
+**Source:** the BPX Karnes LP gathering study, 2026-10-23
+(`Devon_EF/hydraulics/karnes_cdp/karnes_cdp_lp`).
+
+**The network:**
+- 65 pipe edges plus 11 zero-dP supply connectors;
+- 68 nodes, 176 unknowns;
+- 9 independent loops, made by parallel 12" trunks with cross-connects;
+- 464 profile stations (500 ft spacing), PR with Lee-Gonzalez-Eakin
+  viscosity, 79.9 MMSCFD at 40 psig.
+
+**What happened in the run:** the solve took **62 min**. The direct solve
+from a mass-balanced spanning-tree `mdot` guess failed. A 25/50/100 % rate
+continuation, written in the calling script, then converged.
+
+**How the fixes were measured:** each candidate was monkeypatched from
+outside the library and run on scratch copies; the harness is
+`Devon_EF/hydraulics/scripts/solver_benchmark.py`. Every variant gives
+the same node pressures as the 62-min run (to < 0.001 psi), and the saved
+per-pipe profiles match to < 1 Pa.
+
+| Variant | Full model | North branch (11-edge tree) |
+|---|---|---|
+| as is | 62 min (direct solve fails, then continuation) | 14.0 s (+ 9.9 s envelope build in a fresh process) |
+| float LGE (R5.1) | not run | 3.4 s |
+| float LGE + memoized `Line_Segment.dP_dT` (R5.1, R5.2) | **288 s** (failed direct solve 225 s, continuation 62 s); 7,985 residual evals; 95 % cache hits | 0.6 s |
+| … + `jac_sparsity` (R5.3) | **106 s, direct solve converges, no continuation needed**; 3,953 residual evals | not run |
+
+**Station spacing is not the main cost:**
+- The north branch at 100 ft and at 500 ft gives the same pressures
+  (< 0.001 psi); the walks take 2.6 min against 49 s.
+- At 2,500 ft, the looped south/west branch was still running after 26 min.
+- The cost is (number of residual evaluations) × (cost of one evaluation).
+  Both are far larger than they need to be.
+
+### Diagnosis
+
+- **(a) Dense finite-difference Jacobian.** `least_squares` runs with the
+  default `'2-point'` Jacobian, so each Jacobian costs n + 1 = 177
+  residual evaluations. Each evaluation walks **every** edge, which takes
+  0.26 s at the converged state on this model, so one Jacobian takes
+  about 46 s. Yet perturbing one unknown changes only the 1–3 edges that
+  touch it. At least 95 % of the edge walks repeat an inlet state already
+  walked: 492,965 cache hits against 26,385 misses.
+- **(b) The viscosity fallback dominates the walk cost under PR.** cProfile
+  of a memoized north solve:
+  - `compressible_pipe_segment` takes 4.1 s, and `viscosity_LGE` 3.5 s of
+    that;
+  - `viscosity_LGE` converts T, ρ and μ through pint on every call
+    (28k `parse_units`, 14k `Quantity.to`);
+  - `_viscosity_or_LGE` first calls `AS.viscosity()`, which raises under
+    PR, and catches the exception, again on every call.
+- **(c) The envelope is rebuilt in every new process.** `_build_phase_limits`
+  is memoized in-process (§4.3), but the first call costs 9.85 s, and
+  every script run, GUI launch or batch job starts a fresh process. In
+  the north-branch profile it was 10.7 s of a 15.2 s run. For this lean
+  gas PR also returns `T_critical = P_critical = None`.
+- **(d) A poor initial state makes the direct solve fail.**
+  - `P_init` is one scalar for every free node: the mean of the P-spec
+    nodes, 40 psig here, while the converged pressures run from 41 to
+    134 psig.
+  - `T_init` is likewise one scalar.
+  - The direct TRF attempt ran 225 s (78 % of the memoized run) before
+    giving up. A rate continuation from the same guesses converged in
+    62 s.
+  - With `jac_sparsity`, TRF switches to the `lsmr` trust-region solver
+    and converged directly, which suggests the dense `'exact'` subproblem
+    is part of the trouble on this ill-scaled start. Even so, 3,953
+    residual evaluations is a lot of iterations for 176 unknowns.
+- **(e) Warning noise.** `Line_Segment.dP_dT`'s predictive Fanno/isothermal
+  choke diagnostic (R7) fires at LM trial states: 55 `UserWarning`s in one
+  run, none of them at the solution. `Line_Segment.from_csv` also prints
+  one "Profile loaded" line per edge on every build and every load. Both
+  bury real messages.
+
+### Recommendations (ordered by value / effort)
+
+- ✅ **R5.1 [polish, trivial; ~4× per walk under PR]. Plain floats in the
+  viscosity path.**
+  - Rewrite `viscosity_LGE`'s three conversions as constants: T [K] × 1.8
+    → °R, ρ [kg/m³] × 1e-3 → g/cm³, μ [cP] × 1e-3 → Pa·s. It is a
+    documented hot path, so the CLAUDE.md "pint at boundaries" rule
+    applies.
+  - In `_viscosity_or_LGE`, decide once per AbstractState whether
+    `viscosity()` is supported, for example a flag cached by `id(AS)` or
+    set on the FlowState, instead of raising and catching on every slice.
+  - Measured on the north branch: 14.0 → 3.4 s, identical pressures.
+
+- ✅ **R5.2 [gap, small; R5.1 + R5.2 took the full model from 62 min to 288 s, 13×].
+  Memoize edge walks within a `solve()`.**
+  - Inside `residuals()`, key each edge's walk on its exact inputs:
+    (edge, flow direction, P_in, T_in, |mdot|), plus the
+    `walk_edge_inverse` target P for inverse edges.
+  - Return the cached `(walked_P, walked_T, walked_h, outlet_i, sealed[,
+    m_solved])`. This caches at the edge level; the benchmark cached at
+    `Line_Segment.dP_dT` level and got 95 % hits, so the edge level will
+    do at least as well.
+  - Scope the cache to one `solve()` call and bound it (LRU of a few
+    × 10⁴ entries), because LM trial states are never revisited exactly
+    once the iteration moves on.
+  - Exact-float keys are safe: FD columns perturb one unknown, so
+    untouched edges see bit-identical inputs.
+  - Don't cache `ChokedFlowError` or `RuntimeError` outcomes until the
+    penalty paths have been checked to be deterministic. They are, by
+    construction, but verify.
+  - The post-convergence readout walk and the result bundle already
+    re-walk outside `residuals()`, and the benchmark confirmed the saved
+    profiles are unchanged.
+
+- ✅ **R5.3 [gap, small; a further ~2.7× here, and it removed the
+  continuation]. Pass `jac_sparsity` to `least_squares`.** The pattern is
+  known from the graph:
+  - **Mass-balance row** for node i: the `mdot` of edges incident to i.
+  - **Energy-balance row** for node i: P_i and T_i, the incident `mdot`s,
+    and the free P and T at the far end of every incident edge (through
+    `walked_h_out`).
+  - **Pipe-equation row** for edge e: `mdot_e` and the free P and T at
+    both ends (either end can be the flow inlet).
+  - Build it once per `solve()` as a `scipy.sparse.lil_matrix`; the
+    benchmark's `sparse_ls` wrapper does exactly this in about 30 lines.
+  - scipy then groups structurally independent columns, so a Jacobian
+    costs about one evaluation per column group instead of n + 1.
+  - Supplying the pattern forces the `lsmr` trust-region solver. On this
+    model that was a net win: the direct solve converged without
+    continuation. Re-run the `__main__` self-tests and `examples.py` to
+    check that small networks don't regress.
+  - Keep the dense path for networks under ~20 unknowns if they do.
+  - Combined with R5.2 the two overlap: with sparsity, fewer columns are
+    evaluated, and with the cache, each evaluation is cheap. Both are
+    worth having.
+
+- ✅ **R5.4 [gap, small]. A better default initial state.**
+  - Let `P_init` and `T_init` accept `{node: value}` dicts, as
+    `mdot_init_kgs` already does.
+  - When `mdot_init_kgs` is omitted, build the mass-balanced
+    spanning-tree guess inside `solve()`: a shortest-path tree from the
+    P-spec node(s), supplies accumulated toward the root, and a small
+    flow on loop-closing edges. `build_and_solve.mscfd_guess` in the BPX
+    scripts is a 40-line reference.
+  - Then seed `P_init` by marching that tree outward from the P-spec
+    node(s) with a cheap estimate: an ideal-gas isothermal Weymouth or
+    Darcy step per edge at the guessed flow, or one real
+    `Line_Segment.dP_dT` walk per edge in tree order (~0.3 s total here).
+    That puts the start within a few psi of the answer instead of
+    40–130 psi away.
+  - Expect fewer iterations and no failed direct attempt. This is the
+    largest remaining lever on the 3,953 evaluations.
+
+- ✅ **R5.5 [gap, small]. Built-in continuation fallback.**
+  - If the direct solve doesn't converge, `solve()` should itself ramp the
+    Q-spec supplies (for example 25 → 50 → 100 %) and warm-start each
+    stage from the last converged `(P, T, mdot)`.
+  - Today every caller re-implements this: the BPX `build_and_solve.py`
+    mutates `net._nodes[...].Q_ext_spec_qty` from outside.
+  - Also add a stall exit to the direct attempt. After N Jacobian
+    evaluations with < x % residual reduction, hand over to continuation
+    instead of running to `max_nfev`: 225 s of the 288 s run was a
+    direct attempt that was going nowhere.
+
+- ✅ **R5.6 [polish, small]. Persist `_build_phase_limits` across processes.**
+  - Cache the four limits on disk, keyed by (EOS backend, sorted
+    component names, mole fractions rounded to ~1e-9). For example
+    `~/.cache/hydraulics/phase_limits.json`, or a sidecar next to the
+    composition CSV.
+  - Saves ~10 s on every script run and GUI start for a known gas.
+  - Separately, the `None` critical point under PR for this lean gas is
+    worth a look. `_safe_update_PT`'s phase hinting falls back to the
+    cricondentherm/cricondenbar tests, so it is harmless here, but the
+    skill notes that CoolProp's envelope tracer misbehaves past the
+    critical point for these mixtures.
+
+- ✅ **R5.7 [polish, trivial]. Quiet trial-state noise.**
+  - Suppress the R7 predictive choke diagnostic inside `residuals()`, for
+    example with a `diagnose=False` argument on `Line_Segment.dP_dT`, and
+    run it once on the converged readout walk, where a warning means
+    something.
+  - Give `Line_Segment.from_csv` a `verbose=False` default, matching
+    `dP_dT` and `_build_phase_limits`.
+  - Add `nfev`, Jacobian count and wall time per phase (direct /
+    continuation stage) to `verbose` and to `result`. That is the
+    telemetry these diagnoses needed and had to reconstruct.
+
+- **R5.8 [gap, larger; the structural fix]. A loop-flow (mesh) formulation
+  for gathering networks.**
+  - Iterate only on the loop-closing edge flows: 9 here, against 176
+    unknowns now.
+  - Given those, every tree-edge flow follows from mass balance.
+    Pressures follow by walking outward from the P-spec node(s), and
+    temperatures by mixing junctions in topological order of the flow
+    tree.
+  - The residuals are the loop pressure closures (one per chord: walked
+    P around the loop = 0).
+  - A Jacobian then costs ~10 network marches. With R5.1/R5.2 a march
+    costs ≪ 0.3 s, so a large gathering network would solve in seconds.
+  - This is Hardy Cross generalised to a Newton loop method, the standard
+    approach in gas-distribution codes.
+  - Caveats:
+    - it needs a reverse-flow-aware march, because tree edges can carry
+      negative flow in a loop;
+    - it needs care with several P-spec nodes, since each extra one adds a
+      "pseudo-loop" closure;
+    - check valves and inverse-mode edges need special handling.
+  - Worth doing only if R5.1–R5.5 still leave real networks slow. The
+    measured 62 min → 106 s from R5.1–R5.3 alone may be enough.
+
+- **R5.9 [polish, optional]. Parallel edge walks.** Within one residual
+  evaluation the edge walks are independent. A process pool with one
+  AbstractState per worker (AS objects don't pickle) could cut evaluation
+  time by roughly the core count. It is lower priority than R5.2/R5.3,
+  which remove most of the walks altogether, and it adds complexity
+  against the CLAUDE.md preference for comprehensibility.
+
+**Suggested order:**
+1. R5.1 and R5.7 (an hour, no behaviour change);
+2. R5.2 and R5.3 (verify against the self-tests and the `examples.py`
+   suite, as for §4);
+3. R5.4 and R5.5;
+4. R5.6;
+5. R5.8 only if needed.
+
+**Regression check:** re-run the karnes_cdp_lp model and compare
+`results_summary.csv` with the 62-min run's (node pressures agree to
+< 0.001 psi across all benchmark variants so far).
 
 ## Cross-cutting themes
 

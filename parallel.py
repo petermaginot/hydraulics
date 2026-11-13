@@ -282,13 +282,13 @@ def test_parallel_compressible():
     id_val           = ureg.Quantity(3.068, "inch")
     # length           = ureg.Quantity(2000.0, "ft")
     # elevation_change = ureg.Quantity(-1.3359375, "m") #all parallel lines should have identical net elevation changes
-    csv_path = os.path.join(os.path.dirname(__file__), "testprofile_3inS40.csv")
+    csv_path = os.path.join(os.path.dirname(__file__), "Pipe_profiles", "testprofile_3inS40.csv")
     Seg_1 = Line_Segment.from_csv(csv_path, roughness=roughness, name = '1')
     segment_list.append(Seg_1)
 
     Bend_1 = Bend(id_val, 90, 1.5)
 
-    csv_path = os.path.join(os.path.dirname(__file__), "testprofile_ID_OD_WT.csv")
+    csv_path = os.path.join(os.path.dirname(__file__), "Pipe_profiles", "testprofile_ID_OD_WT.csv")
 
     Seg_2 = Line_Segment.from_csv(csv_path, roughness=roughness, name = '2')
 

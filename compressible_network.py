@@ -50,6 +50,7 @@ import csv
 import json
 import math
 import os
+import time
 import warnings
 import numpy as np
 from scipy.optimize import root, least_squares
@@ -62,6 +63,7 @@ from network import (
 from compressible_flow import (
     _build_phase_limits, _safe_update_PT, _safe_flowstate_update_PT,
     _solve_mdot_for_outlet_P, _ideal_gas_G_max,
+    _metastable_gas_inside_envelope, _inside_envelope,
     FlowState, ChokedFlowError,
 )
 
@@ -112,6 +114,303 @@ def _qty_to_mdot_kgs_compressible(qty, abstract_state):
             "([substance]/[time], e.g. kg/s, mmscf/day, mol/s)."
         )
     raise ValueError(f"Q_ext has unrecognized dimensions {dict(dim)}.")
+
+
+# ---------------------------------------------------------------------------
+# Solver tuning constants (see network.md "Compressible solver: speed on
+# large networks")
+# ---------------------------------------------------------------------------
+
+# Edge-walk memo bound per solve().  The dict is cleared (not LRU-evicted)
+# when it reaches this size; trial states are never revisited once the
+# iteration moves on, so the simple bound loses nothing.  0 disables the
+# memo (used by the self-tests for an A/B check).
+_WALK_CACHE_MAX = 50_000
+
+# Linear-theory initial state: number of re-linearizations, and the
+# relative flow change at which they stop early.
+_LT_MAX_ITERS = 30
+_LT_REL_TOL   = 1e-3
+
+# Rate-continuation stages (fractions of every Q_ext spec) used when the
+# direct solve fails, or always with continuation="always".
+_CONTINUATION_STAGES = (0.25, 0.5, 1.0)
+
+# Stall exit for the direct attempt: give up (and hand over to
+# continuation) when the best least-squares cost has not dropped by at
+# least _STALL_REL_DROP over the last _STALL_ITERS iterations.  Never
+# fires once the residual norm is below the convergence threshold.
+_STALL_ITERS    = 15
+_STALL_REL_DROP = 0.10
+
+# Residual-norm threshold for declaring a solve converged.
+_CONVERGED_NORM = 1e-3
+
+# Every residual entry when a trial node state cannot be flashed (inside
+# the two-phase envelope; see residuals() in Compressible_Network.solve).
+# Far above any O(1) normalized residual, so the trust region always
+# rejects the step.
+_INFEASIBLE_RESIDUAL = 1.0e3
+
+
+def _parse_node_init(value, unit, idx_of, label):
+    """Normalize a P_init / T_init argument.
+
+    Returns (scalar, overrides): `scalar` is an SI float to broadcast to
+    every free node (or None for "use the automatic value"), `overrides`
+    maps node index -> SI float for a {node_name: value} dict.  Values may
+    be pint Quantities or SI floats.
+    """
+    if value is None:
+        return None, {}
+    if isinstance(value, dict):
+        overrides = {}
+        for name, v in value.items():
+            if name not in idx_of:
+                raise KeyError(
+                    f"Compressible_Network.solve: {label} names unknown "
+                    f"node {name!r}."
+                )
+            overrides[idx_of[name]] = float(_to_si_or_none(v, unit))
+        return None, overrides
+    return float(_to_si_or_none(value, unit)), {}
+
+
+def _edge_resistance(edge, mdot_abs, mu):
+    """Ideal-gas isothermal flow resistance of one edge [1/m^4]:
+    sum f*dL/(D*A^2) over its Line_Segment profile slices plus sum K/A^2
+    over fittings with a fixed K (Valve, CheckValve).  Bends, orifices and
+    area changes have no fixed K and contribute 0.  See
+    _linear_theory_guess for how it is used."""
+    from compressible_flow import _profile_friction_terms
+
+    resist = 0.0
+    for c in edge.components:
+        if hasattr(c, "profile"):
+            for fL_over_D, area in _profile_friction_terms(
+                    c.profile, c.roughness_si, mdot_abs, mu):
+                resist += fL_over_D / (area * area)
+        elif getattr(c, "K", None):
+            A_in = c.inlet_area_si
+            resist += c.K / (A_in * A_in)
+    return resist
+
+
+def _linear_theory_guess(edges, idx_of, n_nodes, P_fixed, supply_kgs,
+                         T_ref, elevation, abstract_state, limits):
+    """Initial node pressures and edge flows from an ideal-gas isothermal
+    network solve (the "linear theory" method for gas networks).
+
+    Each edge obeys the isothermal ideal-gas pipe law plus a hydrostatic
+    term.  Derivation (constant T, neglecting the acceleration term, Darcy
+    f): dP = -(f/D) * G^2/(2*rho) * dx with P/rho = Z*R*T/M constant
+    integrates to P_up^2 - P_down^2 = (P/rho) * G^2 * f*L/D; a fitting of
+    loss coefficient K contributes K in place of f*L/D.  Summed over an
+    edge (see _edge_resistance), with u = P^2:
+
+        u_from - u_to = (P/rho) * R_e * mdot*|mdot|  +  h_e,
+        h_e = 2 * P_ref * rho_ref * g * (z_to - z_from)
+
+    Writing mdot_e = c_e * (u_from - u_to - h_e) with
+    c_e = 1 / ((P/rho) * R_e * |mdot_e|) evaluated at the previous flows
+    makes node mass balance a linear system in u.  It is re-solved with
+    updated |mdot| until the flows settle, averaging successive flow
+    iterates to damp the classic linear-theory oscillation.  Every
+    iterate satisfies mass balance exactly at every free node, and flows
+    split around loops by resistance.
+
+    This replaced a spanning-tree march: on a 9-loop gathering network a
+    tree routes each loop's flow down one path, roughly doubling it, and
+    the seeded pressures came out ~480 psi high against a 40-134 psig
+    answer.
+
+    Only a seed: P/rho, viscosity and T are taken at one reference state
+    (mean P-spec pressure, T_ref), and resistance-free edges (connectors,
+    bends, orifices) get a small floor resistance.  Flows are clipped to
+    the total external supply, which only bites between two P-spec nodes
+    joined by a near-zero resistance.
+
+    Args:
+        P_fixed    : dict node index -> P [Pa] for the P-spec nodes.
+        supply_kgs : per-node external flow [kg/s], positive into the
+                     network (0 at P-spec nodes and junctions).
+        T_ref      : reference temperature [K].
+        elevation  : per-node elevation [m].
+        limits     : (T_cric, P_bar, T_c, P_c) phase-envelope limits.
+    Returns:
+        (P, mdot): per-node pressure array [Pa] and per-edge signed
+        from->to flow array [kg/s].  Nodes no P-spec node can reach get
+        the mean P-spec pressure, and their edges a small nominal flow.
+    """
+    from compressible_flow import _viscosity_or_LGE, _GRAVITY_MS2
+
+    ends = [(idx_of[e.from_node], idx_of[e.to_node]) for e in edges]
+    total = sum(abs(q) for q in supply_kgs)
+    m_scale = total if total > 0.0 else 1.0
+    P_ref = sum(P_fixed.values()) / len(P_fixed)
+
+    # Free nodes reachable from a P-spec node; the rest would make the
+    # linear system singular.
+    nbrs = [[] for _ in range(n_nodes)]
+    for f, t in ends:
+        nbrs[f].append(t)
+        nbrs[t].append(f)
+    reached, frontier = set(P_fixed), list(P_fixed)
+    while frontier:
+        for j in nbrs[frontier.pop()]:
+            if j not in reached:
+                reached.add(j)
+                frontier.append(j)
+    free = [i for i in range(n_nodes) if i in reached and i not in P_fixed]
+    col = {i: k for k, i in enumerate(free)}
+
+    try:
+        _safe_update_PT(abstract_state, P_ref, T_ref, *limits)
+        rho_ref = abstract_state.rhomass()
+        mu = _viscosity_or_LGE(abstract_state, T_ref, rho_ref)
+    except RuntimeError:
+        # Reference state unflashable (inside the two-phase envelope):
+        # ideal gas and a typical gas viscosity are good enough for a seed.
+        rho_ref = P_ref * abstract_state.molar_mass() / (8.314462618 * T_ref)
+        mu = 1.0e-5
+    P_over_rho = P_ref / rho_ref   # Z*R*T/M at the reference state
+    head = [2.0 * P_ref * rho_ref * _GRAVITY_MS2 * (elevation[t] - elevation[f])
+            for f, t in ends]
+
+    u = np.full(n_nodes, P_ref * P_ref)
+    for i, P_i in P_fixed.items():
+        u[i] = P_i * P_i
+    mdot = np.full(len(edges), 0.01 * m_scale)
+    m_lin = np.full(len(edges), m_scale)   # |mdot| used to linearize
+    for it in range(_LT_MAX_ITERS):
+        R = np.array([P_over_rho * _edge_resistance(e, abs(m), mu)
+                      for e, m in zip(edges, m_lin)])
+        R = np.maximum(R, max(1e-6 * R.max(), 1e-30))
+        c = 1.0 / (R * np.maximum(np.abs(m_lin), 1e-6 * m_scale))
+
+        # Node mass balance  sum_in mdot - sum_out mdot + supply = 0  with
+        # mdot_e = c_e * (u_from - u_to - h_e); P-spec u moved to the RHS.
+        A = np.zeros((len(free), len(free)))
+        b = np.array([-supply_kgs[i] for i in free])
+        for e_idx, (f, t) in enumerate(ends):
+            ce = c[e_idx]
+            for node, sign in ((t, +1.0), (f, -1.0)):   # into t, out of f
+                if node not in col:
+                    continue
+                r = col[node]
+                # sign * c * (u_f - u_t - h) contributes to node's inflow
+                for other, coeff in ((f, sign * ce), (t, -sign * ce)):
+                    if other in col:
+                        A[r, col[other]] += coeff
+                    else:
+                        b[r] -= coeff * u[other]
+                b[r] += sign * ce * head[e_idx]
+        if free:
+            u_free = np.linalg.solve(A, b)
+            for i, k in col.items():
+                u[i] = u_free[k]
+
+        mdot_new = np.array([
+            c[e_idx] * (u[f] - u[t] - head[e_idx])
+            if f in reached and t in reached else 0.01 * m_scale
+            for e_idx, (f, t) in enumerate(ends)
+        ])
+        change = np.max(np.abs(mdot_new - mdot)) / m_scale
+        mdot = mdot_new
+        m_lin = 0.5 * (m_lin + np.abs(mdot_new)) if it > 0 else np.abs(mdot_new)
+        if change < _LT_REL_TOL:
+            break
+
+    if total > 0.0:
+        mdot = np.clip(mdot, -total, total)
+    P_floor = 0.1 * min(P_fixed.values())
+    P = np.array([math.sqrt(u[i]) if i in reached and u[i] > P_floor ** 2
+                  else (P_floor if i in reached else P_ref)
+                  for i in range(n_nodes)])
+    return P, mdot
+
+
+def _jacobian_sparsity(edges, idx_of, p_free_idx, t_free_idx, adj):
+    """Structural nonzero pattern of the residual Jacobian.
+
+    Unknown order is [free P | free T | edge mdot]; residual order is
+    [mass balance per free-P node | energy balance per free-T node | pipe
+    equation per edge] (see Compressible_Network.solve).
+
+      - mass balance, node i   : mdot of every edge incident to i;
+      - energy balance, node i : free P/T of i; incident mdots; free P/T
+                                 at both ends of every incident edge
+                                 (the walked inflow enthalpy depends on
+                                 the far-end state);
+      - pipe equation, edge e  : mdot_e and free P/T at both ends (either
+                                 end can be the flow inlet).
+
+    Passed to least_squares as jac_sparsity, so a finite-difference
+    Jacobian costs one residual evaluation per group of structurally
+    independent columns instead of one per unknown.
+    """
+    from scipy.sparse import lil_matrix
+
+    n_p, n_t = len(p_free_idx), len(t_free_idx)
+    p_col = {i: j for j, i in enumerate(p_free_idx)}
+    t_col = {i: n_p + j for j, i in enumerate(t_free_idx)}
+    m0 = n_p + n_t   # first mdot column
+
+    def pt_cols(i):
+        return [c for c in (p_col.get(i), t_col.get(i)) if c is not None]
+
+    def end_cols(e_idx):
+        edge = edges[e_idx]
+        return pt_cols(idx_of[edge.from_node]) + pt_cols(idx_of[edge.to_node])
+
+    n = m0 + len(edges)
+    J = lil_matrix((n, n), dtype=int)
+    for row, i in enumerate(p_free_idx):
+        for e_idx, _sign in adj[i]:
+            J[row, m0 + e_idx] = 1
+    for j, i in enumerate(t_free_idx):
+        row = n_p + j
+        for c in pt_cols(i):
+            J[row, c] = 1
+        for e_idx, _sign in adj[i]:
+            J[row, m0 + e_idx] = 1
+            for c in end_cols(e_idx):
+                J[row, c] = 1
+    for e_idx in range(len(edges)):
+        row = m0 + e_idx
+        J[row, m0 + e_idx] = 1
+        for c in end_cols(e_idx):
+            J[row, c] = 1
+    return J
+
+
+class _StallMonitor:
+    """least_squares callback that stops a direct attempt going nowhere.
+
+    Called once per optimizer iteration with the intermediate result
+    (scipy >= 1.16).  Raises StopIteration -- least_squares then returns
+    status -2 -- when the best cost over the last _STALL_ITERS iterations
+    is not at least _STALL_REL_DROP below the best cost before them.
+    Inactive once the residual norm is below _CONVERGED_NORM, so a solve
+    sitting on its noise floor near the root is never cut short.
+    """
+
+    def __init__(self):
+        self.costs = []
+        self.stalled = False
+
+    def __call__(self, intermediate_result):
+        cost = float(intermediate_result.cost)
+        self.costs.append(cost)
+        if math.sqrt(2.0 * cost) < _CONVERGED_NORM:
+            return
+        if len(self.costs) <= _STALL_ITERS:
+            return
+        best_before = min(self.costs[:-_STALL_ITERS])
+        best_recent = min(self.costs[-_STALL_ITERS:])
+        if best_recent > (1.0 - _STALL_REL_DROP) * best_before:
+            self.stalled = True
+            raise StopIteration
 
 
 # ---------------------------------------------------------------------------
@@ -236,8 +535,9 @@ class Compressible_Network(Network):
         self._node_order.append(name)
 
     def solve(self, abstract_state, *, P_init=None, T_init=None,
-              mdot_init_kgs=1.0, verbose=False, xtol=1e-8, maxfev=5000,
-              progress_callback=None):
+              mdot_init_kgs=None, verbose=False, xtol=1e-8, maxfev=5000,
+              progress_callback=None, sparse_jacobian=False,
+              continuation="auto"):
         """Solve the compressible network.
 
         Args:
@@ -245,39 +545,84 @@ class Compressible_Network(Network):
                              composition.  Phase-envelope limits are
                              precomputed once and forwarded to every dP_dT
                              call.  AS is mutated repeatedly during the solve.
-            P_init         : float (Pa) or None.  Initial guess for free
-                             pressures.  Defaults to the mean of P-spec
-                             values.
-            T_init         : float (K) or None.  Initial guess for free
-                             temperatures.  Defaults to the mean of T-spec
-                             values, or 300 K if no T is spec'd.
-            mdot_init_kgs  : float OR dict {edge_name: kg/s}.  Default 1.0
-                             (uniform).  On networks with junctions a
-                             scalar guess is mass-imbalanced at the
-                             junction, which can leave the LM solver stuck
-                             at the trivial "all zero" minimum -- pass a
-                             dict that satisfies mass balance at every
-                             junction to avoid this.
-            verbose        : bool.
+            P_init         : Initial guess for free pressures.  None
+                             (default): pressures from an ideal-gas
+                             isothermal network solve (see
+                             _linear_theory_guess).  A float (Pa) or
+                             Quantity is broadcast to every free node.  A
+                             dict {node_name: value} overrides the
+                             automatic seed at the named nodes only.
+            T_init         : Initial guess for free temperatures.  None
+                             (default): the mean of the T-spec values, or
+                             300 K if no T is spec'd.  Float (K) /
+                             Quantity broadcast, or a {node_name: value}
+                             dict of per-node overrides.
+            mdot_init_kgs  : None (default), float, or dict
+                             {edge_name: kg/s}.  None uses the
+                             mass-balanced flows of the same ideal-gas
+                             network solve, split around loops by
+                             resistance (see _linear_theory_guess).  A
+                             purely pressure-driven network (no Q_ext
+                             specs) falls back to 1.0 kg/s on every
+                             edge.  A
+                             scalar is broadcast; it is mass-imbalanced at
+                             any junction, which can leave the solver at
+                             the trivial "all zero" minimum.
+            verbose        : bool.  Prints one line per solver stage.
             xtol           : float, LM tolerance on unknowns / residual.
-            maxfev         : int, max function evaluations.
+            maxfev         : int, max function evaluations per stage.
             progress_callback : callable(nfev, residual_norm) or None.
                              Called from inside the residual function after
-                             each evaluation.  Lets a GUI surface progress
-                             during a long solve.  Exceptions raised by the
+                             each evaluation (nfev counts across all
+                             stages).  Lets a GUI surface progress during a
+                             long solve.  Exceptions raised by the
                              callback are swallowed so a buggy reporter
                              can't abort the solve.
+            sparse_jacobian : bool.  Default False.  True passes the
+                             residual Jacobian's structural sparsity to
+                             least_squares (see _jacobian_sparsity), so a
+                             finite-difference Jacobian costs one residual
+                             evaluation per column group rather than one
+                             per unknown -- but scipy then solves the
+                             trust-region subproblem with lsmr instead of
+                             exactly, which took 228 iterations (91 s)
+                             where the dense default took 5 (4.8 s) on a
+                             68-node gathering network.  With the
+                             edge-walk memo a dense FD Jacobian re-walks
+                             only the edges each column touches, so it is
+                             cheap; consider True only for networks of
+                             several hundred nodes, where the per-
+                             evaluation node-balance overhead grows.
+            continuation   : "auto" (default), "always", or "never".
+                             "auto" tries a direct solve with a stall
+                             exit; if that fails it ramps every Q_ext spec
+                             through _CONTINUATION_STAGES (25 / 50 / 100 %),
+                             warm-starting each stage from the last.
+                             "always" skips the direct attempt; "never"
+                             runs the direct solve alone, without the
+                             stall exit.  A network without Q_ext specs has
+                             nothing to ramp and always solves directly.
 
         Returns:
             dict with keys "P_Pa", "T_K", "mdot_kgs", "Q_ext_mdot_kgs",
-            "component_outlet_PT", and "converged".  The first four match
-            the incompressible NetworkResult conventions (with mass flow
-            and temperature added).  "component_outlet_PT" maps each
-            edge name to a list of (P_Pa, T_K) tuples giving the flow-
-            direction outlet conditions of each component, indexed by
+            "component_outlet_PT", "converged", and "solve_stats".  The
+            first four match the incompressible NetworkResult conventions
+            (with mass flow and temperature added).  "component_outlet_PT"
+            maps each edge name to a list of (P_Pa, T_K) tuples giving the
+            flow-direction outlet conditions of each component, indexed by
             the original edge.components order (regardless of whether
             the converged flow ran forward or reverse on that edge).
+            "solve_stats" is solver telemetry: {"stages": [{"label",
+            "scale", "nfev", "njev", "wall_s", "residual_norm", "status",
+            "converged"}, ...], "walk_cache": {"hits", "misses"},
+            "wall_s"}.
         """
+        if continuation not in ("auto", "always", "never"):
+            raise ValueError(
+                f"Compressible_Network.solve: continuation must be 'auto', "
+                f"'always', or 'never' (got {continuation!r})."
+            )
+        t_solve_start = time.perf_counter()
         node_names = list(self._node_order)
         n_nodes    = len(node_names)
         n_edges    = len(self._edges)
@@ -368,49 +713,97 @@ class Compressible_Network(Network):
             adj[idx_of[edge.from_node]].append((e_idx, -1))
             adj[idx_of[edge.to_node]  ].append((e_idx, +1))
 
-        # Initial guesses.
-        if P_init is None:
-            P_init = sum(self._nodes[node_names[i]].P_spec_Pa for i in p_spec_idx) \
-                     / len(p_spec_idx)
-        if T_init is None:
-            if t_spec_idx:
-                T_init = sum(self._nodes[node_names[i]].T_spec_K for i in t_spec_idx) \
-                         / len(t_spec_idx)
-            else:
-                T_init = 300.0
-
         n_p_free = len(p_free_idx)
         n_t_free = len(t_free_idx)
 
-        # Per-edge initial mdot.  Accept either a scalar (broadcast) or a
-        # dict keyed by edge name.  A scalar broadcast guess is wrong at
-        # any junction with unequal in/out edge counts, so passing a dict
-        # is recommended for any network beyond single-path.
-        if isinstance(mdot_init_kgs, dict):
-            mdot0_per_edge = np.empty(n_edges)
+        # Precompute phase-envelope limits once -- _build_phase_limits is
+        # expensive for HEOS mixtures and the composition is constant.
+        T_cric, P_bar, T_c, P_c = _build_phase_limits(abstract_state)
+        limits = (T_cric, P_bar, T_c, P_c)
+
+        # ---- Initial state (improvements.md R5.4) --------------------------
+        # P_spec_mean is also the pressure scale P_ref for the pipe
+        # residuals, independent of whatever guess is used.
+        P_spec_mean = sum(self._nodes[node_names[i]].P_spec_Pa
+                          for i in p_spec_idx) / len(p_spec_idx)
+        P_init_scalar, P_init_dict = _parse_node_init(
+            P_init, "Pa", idx_of, "P_init")
+        T_init_scalar, T_init_dict = _parse_node_init(
+            T_init, "K", idx_of, "T_init")
+
+        if T_init_scalar is None:
+            if t_spec_idx:
+                T_init_scalar = sum(self._nodes[node_names[i]].T_spec_K
+                                    for i in t_spec_idx) / len(t_spec_idx)
+            else:
+                T_init_scalar = 300.0
+        T_guess = np.full(n_nodes, float(T_init_scalar))
+        for i, T_val in T_init_dict.items():
+            T_guess[i] = T_val
+        for i in t_spec_idx:
+            T_guess[i] = self._nodes[node_names[i]].T_spec_K
+
+        P_root = {i: self._nodes[node_names[i]].P_spec_Pa for i in p_spec_idx}
+        elevation = [self._nodes[n].elevation_m for n in node_names]
+        supply_kgs = [mdot_ext_spec[n] or 0.0 for n in node_names]
+        has_q_spec = any(supply_kgs)
+
+        def auto_state(scale):
+            """Linear-theory (P, mdot) at `scale` x every Q_ext spec."""
+            return _linear_theory_guess(
+                self._edges, idx_of, n_nodes, P_root,
+                [scale * q for q in supply_kgs],
+                float(np.mean(T_guess)), elevation, abstract_state, limits)
+
+        P_auto_full, mdot_auto_full = auto_state(1.0)
+
+        # Full-rate per-edge initial mdot.  None: the linear-theory flows
+        # (mass-balanced, split around loops by resistance); a network
+        # with no Q_ext specs is purely pressure-driven and starts from
+        # 1.0 kg/s on every edge instead, since near-zero-resistance edges
+        # between P-spec nodes make potential-flow guesses meaningless
+        # there.  A scalar or {edge: kg/s} dict overrides.
+        if mdot_init_kgs is None:
+            mdot_full = (mdot_auto_full if has_q_spec
+                         else np.full(n_edges, 1.0))
+            mdot_ref_scalar = float(np.max(np.abs(mdot_full))) or 1.0
+        elif isinstance(mdot_init_kgs, dict):
+            mdot_full = np.empty(n_edges)
             for e_idx, edge in enumerate(self._edges):
                 if edge.name not in mdot_init_kgs:
                     raise KeyError(
                         f"Compressible_Network.solve: mdot_init_kgs dict "
                         f"missing entry for edge {edge.name!r}."
                     )
-                mdot0_per_edge[e_idx] = float(mdot_init_kgs[edge.name])
+                mdot_full[e_idx] = float(mdot_init_kgs[edge.name])
             mdot_ref_scalar = max(
                 abs(v) for v in mdot_init_kgs.values()
             ) or 1.0
         else:
-            mdot0_per_edge = np.full(n_edges, float(mdot_init_kgs))
+            mdot_full = np.full(n_edges, float(mdot_init_kgs))
             mdot_ref_scalar = max(abs(float(mdot_init_kgs)), 1e-6)
 
-        x0 = np.concatenate([
-            np.full(n_p_free, float(P_init)),
-            np.full(n_t_free, float(T_init)),
-            mdot0_per_edge,
-        ])
+        def initial_x(scale):
+            """x0 for a stage running at `scale` x every Q_ext spec."""
+            if scale == 1.0:
+                P_auto, mdot_auto = P_auto_full, mdot_auto_full
+            else:
+                P_auto, mdot_auto = auto_state(scale)
+            if mdot_init_kgs is None and has_q_spec:
+                mdot0 = mdot_auto
+            else:
+                mdot0 = scale * mdot_full
+            if P_init_scalar is not None:
+                P0 = np.full(n_nodes, P_init_scalar)
+            else:
+                P0 = P_auto.copy()
+            for i, P_val in P_init_dict.items():
+                P0[i] = P_val
+            return np.concatenate([
+                P0[p_free_idx], T_guess[t_free_idx], mdot0,
+            ])
 
-        # Precompute phase-envelope limits once -- _build_phase_limits is
-        # expensive for HEOS mixtures and the composition is constant.
-        T_cric, P_bar, T_c, P_c = _build_phase_limits(abstract_state)
+        x0 = initial_x(1.0)
 
         # Resolve the cross-section flow area at every node.  Used to seed
         # the FlowState at every edge walk so the node's (P, T) is
@@ -561,8 +954,17 @@ class Compressible_Network(Network):
                     T_cricondentherm=T_cric, P_cricondenbar=P_bar,
                     T_critical=T_c, P_critical=P_c,
                 )
-                for c in comps:
-                    c.dP_dT(fs)
+                # Component diagnostics (Line_Segment's predictive choke
+                # check, Orifice correlation-range, ...) at LM trial
+                # states are noise -- dozens per solve, none meaningful.
+                # Silence them here, as walk_edge_inverse does; the
+                # post-convergence readout walk below runs unsilenced, so
+                # each warning that holds at the solution still fires
+                # once.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    for c in comps:
+                        c.dP_dT(fs)
             except ChokedFlowError as e:
                 # mdot-dependent penalty so the LM solver has a gradient
                 # to follow back below choke.  A flat _WALK_FAIL_P_PA wall
@@ -786,13 +1188,101 @@ class Compressible_Network(Network):
         # All three are then O(1) at the initial guess and any further
         # imbalance is relative, so the Jacobian is not dominated by one
         # equation type.
-        P_ref      = max(abs(P_init), 1.0)
+        P_ref      = max(abs(P_spec_mean), 1.0)
         mdot_ref   = mdot_ref_scalar
         energy_ref = mdot_ref * 1.0e6   # J/s, rough enthalpy scale
 
         nfev_counter = [0]
 
+        # Fraction of every Q_ext spec applied in the current stage; < 1
+        # only during rate continuation (see run_stage below).
+        ext_scale = [1.0]
+
+        # Edge-walk memo (improvements.md R5.2).  A finite-difference
+        # Jacobian column perturbs one unknown (or, with jac_sparsity, a
+        # group of structurally independent ones), so most edges see
+        # bit-identical inputs to the base evaluation; re-walking them is
+        # pure waste.  The key holds exactly the inputs the walk reads:
+        #   forward edge : (e_idx, mdot, P_in, T_in) at the flow-inlet node
+        #                  picked by the sign of mdot (this also covers the
+        #                  sealed check-valve pass-through, which reads the
+        #                  same node);
+        #   inverse edge : (e_idx, mdot, P_in, T_in, P_target) -- mdot is
+        #                  the brentq seed, so it stays in the key.
+        # The cached value is the full walk return tuple, including the
+        # deterministic penalty tuples built after a caught ChokedFlowError
+        # / RuntimeError.  Nothing downstream relies on the AbstractState
+        # a walk leaves behind: the energy balance and the readout re-seed
+        # it with _safe_update_PT before every read.
+        walk_cache = {}
+        walk_cache_stats = {"hits": 0, "misses": 0}
+
+        def cached_walk(e_idx, mdot_e, P, T):
+            """walk_edge / walk_edge_inverse through the memo.  Always
+            returns the 7-tuple (P_out, T_out, h_out, inlet_i, outlet_i,
+            sealed, mdot_solved); mdot_solved is 0.0 on forward edges."""
+            edge = self._edges[e_idx]
+            mdot_e = float(mdot_e)
+            if inverse_of[e_idx]:
+                fi, ti = idx_of[edge.from_node], idx_of[edge.to_node]
+                key = (e_idx, mdot_e, float(P[fi]), float(T[fi]),
+                       float(P[ti]))
+            else:
+                i_in = idx_of[edge.from_node if mdot_e >= 0.0
+                              else edge.to_node]
+                key = (e_idx, mdot_e, float(P[i_in]), float(T[i_in]))
+            hit = walk_cache.get(key)
+            if hit is not None:
+                walk_cache_stats["hits"] += 1
+                return hit
+            walk_cache_stats["misses"] += 1
+            if inverse_of[e_idx]:
+                out = walk_edge_inverse(edge, mdot_e, P, T)
+            else:
+                out = walk_edge(edge, mdot_e, P, T) + (0.0,)
+            if _WALK_CACHE_MAX > 0:
+                if len(walk_cache) >= _WALK_CACHE_MAX:
+                    walk_cache.clear()
+                walk_cache[key] = out
+            return out
+
+        infeasible_evals = [0]
+
         def residuals(x):
+            """Residual vector at x, or a constant penalty vector when a
+            trial node state cannot be flashed.
+
+            The stages run inside _metastable_gas_inside_envelope(), so a
+            trial state inside the two-phase envelope gets the smooth gas
+            root rather than a refusal.  A flash can still fail outright
+            (no gas root deep in the dome, an extreme trial state), and a
+            trial step can park a *node* (P, T) there; that state is re-
+            flashed by walk_edge's own penalty handlers, by
+            walk_edge_inverse's guards, and by the energy balance, none of
+            which can return a meaningful value.  Rather than guard every
+            call site, the whole evaluation is abandoned and a large
+            constant residual returned: the trust region rejects the step
+            and shrinks, exactly as for a penalty walk.
+            """
+            try:
+                res = residuals_at(x)
+            except (RuntimeError, ValueError):
+                infeasible_evals[0] += 1
+                res = np.full(n_p_free + n_t_free + n_edges,
+                              _INFEASIBLE_RESIDUAL)
+            nfev_counter[0] += 1
+            if progress_callback is not None:
+                # Swallow callback exceptions so a buggy reporter (GUI
+                # progress hook etc.) cannot abort the solve.
+                try:
+                    progress_callback(
+                        nfev_counter[0], float(np.linalg.norm(res)),
+                    )
+                except Exception:
+                    pass
+            return res
+
+        def residuals_at(x):
             P, T, mdot = unpack(x)
             res = np.empty(n_p_free + n_t_free + n_edges)
 
@@ -802,15 +1292,11 @@ class Compressible_Network(Network):
             outlet_i_of    = [None] * n_edges
             sealed_of      = [False] * n_edges
 
-            for e_idx, edge in enumerate(self._edges):
-                if inverse_of[e_idx]:
-                    wP, wT, wh, _, outlet_i, sealed, m_solved = \
-                        walk_edge_inverse(edge, mdot[e_idx], P, T)
-                    mdot_solved_of[e_idx] = m_solved
-                else:
-                    wP, wT, wh, _, outlet_i, sealed = walk_edge(
-                        edge, mdot[e_idx], P, T
-                    )
+            for e_idx in range(n_edges):
+                wP, wT, wh, _, outlet_i, sealed, m_solved = cached_walk(
+                    e_idx, mdot[e_idx], P, T
+                )
+                mdot_solved_of[e_idx] = m_solved
                 walked_P_out[e_idx] = wP
                 walked_h_out[e_idx] = wh
                 outlet_i_of[e_idx]  = outlet_i
@@ -819,7 +1305,8 @@ class Compressible_Network(Network):
             # Mass balance at each non-P-spec node (normalized by mdot_ref).
             for j, i in enumerate(p_free_idx):
                 name = node_names[i]
-                ext = mdot_ext_spec[name] if mdot_ext_spec[name] is not None else 0.0
+                ext = (mdot_ext_spec[name] * ext_scale[0]
+                       if mdot_ext_spec[name] is not None else 0.0)
                 net_in = 0.0
                 for e_idx, sign in adj[i]:
                     net_in += sign * mdot[e_idx]
@@ -868,7 +1355,7 @@ class Compressible_Network(Network):
                 # P-spec'd nodes, the mass-balance-implied value.
                 name = node_names[i]
                 if mdot_ext_spec[name] is not None:
-                    Q_ext_eff = mdot_ext_spec[name]
+                    Q_ext_eff = mdot_ext_spec[name] * ext_scale[0]
                 elif node.P_spec_Pa is not None:
                     Q_ext_eff = -net_in_edges
                 else:
@@ -923,17 +1410,6 @@ class Compressible_Network(Network):
                         walked_P_out[e_idx] - P[outlet_i_of[e_idx]]
                     ) / P_ref
 
-            nfev_counter[0] += 1
-            if progress_callback is not None:
-                # Swallow callback exceptions so a buggy reporter (GUI
-                # progress hook etc.) cannot abort the solve.
-                try:
-                    progress_callback(
-                        nfev_counter[0], float(np.linalg.norm(res)),
-                    )
-                except Exception:
-                    pass
-
             return res
 
         # scipy.optimize.least_squares with the Trust Region Reflective
@@ -946,12 +1422,15 @@ class Compressible_Network(Network):
         n_total = n_p_free + n_t_free + n_edges
         lb = np.empty(n_total)
         ub = np.empty(n_total)
-        # P bounds: positive only, capped by 10x P_init.
+        # P bounds: positive only, capped at 10x the largest spec'd or
+        # seeded pressure.
         lb[:n_p_free] = 1.0
-        ub[:n_p_free] = 10.0 * abs(P_init)
-        # T bounds: above absolute zero, capped at 5x T_init.
+        ub[:n_p_free] = 10.0 * max(
+            [abs(v) for v in P_root.values()] + [abs(v) for v in x0[:n_p_free]]
+        )
+        # T bounds: above absolute zero, capped at 5x the largest T guess.
         lb[n_p_free:n_p_free + n_t_free] = 1.0
-        ub[n_p_free:n_p_free + n_t_free] = 5.0 * abs(T_init)
+        ub[n_p_free:n_p_free + n_t_free] = 5.0 * float(np.max(np.abs(T_guess)))
         # mdot bounds: signed, bounded by 100x typical magnitude.
         lb[n_p_free + n_t_free:] = -100.0 * mdot_ref_scalar
         ub[n_p_free + n_t_free:] = +100.0 * mdot_ref_scalar
@@ -973,22 +1452,91 @@ class Compressible_Network(Network):
         )
         if any(inverse_of):
             ls_kwargs["diff_step"] = 1.0e-5
+        # Optional structural Jacobian sparsity (improvements.md R5.3).
+        # scipy then groups structurally independent columns, so one FD
+        # Jacobian costs ~(number of column groups) evaluations instead of
+        # n + 1, but it also switches the trust-region subproblem to lsmr,
+        # which converges far more slowly from a good start -- hence
+        # opt-in.  See the sparse_jacobian docstring.
+        if sparse_jacobian:
+            ls_kwargs["jac_sparsity"] = _jacobian_sparsity(
+                self._edges, idx_of, p_free_idx, t_free_idx, adj)
 
-        sol_obj = least_squares(residuals, x0, **ls_kwargs)
-        residual_norm = float(np.linalg.norm(sol_obj.fun))
-        converged = sol_obj.success and residual_norm < 1e-3
+        solve_stats = {"stages": [], "walk_cache": walk_cache_stats}
+        # infeasible_evals is filled in at the end (see residuals()).
+
+        def run_stage(x_start, scale, label, stall_exit):
+            """One least_squares run with every Q_ext spec scaled by
+            `scale`.  Returns (OptimizeResult, converged, residual_norm)
+            and appends the stage's telemetry to solve_stats."""
+            ext_scale[0] = scale
+            walk_cache.clear()   # keys don't include the scale
+            kwargs = dict(ls_kwargs)
+            if stall_exit:
+                kwargs["callback"] = _StallMonitor()
+            t0 = time.perf_counter()
+            sol_obj = least_squares(
+                residuals, np.clip(x_start, lb, ub), **kwargs)
+            norm = float(np.linalg.norm(sol_obj.fun))
+            ok = bool(sol_obj.success) and norm < _CONVERGED_NORM
+            stage = {
+                "label": label, "scale": scale,
+                "nfev": int(sol_obj.nfev),
+                "njev": None if sol_obj.njev is None else int(sol_obj.njev),
+                "wall_s": time.perf_counter() - t0,
+                "residual_norm": norm,
+                "status": int(sol_obj.status),
+                "converged": ok,
+            }
+            solve_stats["stages"].append(stage)
+            if verbose:
+                stalled = " (stall exit)" if sol_obj.status == -2 else ""
+                print(
+                    f"Compressible_Network.solve [{label}]: "
+                    f"status={sol_obj.status}{stalled}, nfev={stage['nfev']}, "
+                    f"njev={stage['njev']}, residual norm = {norm:.3e}, "
+                    f"{stage['wall_s']:.1f} s"
+                )
+            return sol_obj, ok, norm
+
+        # Direct attempt, then rate continuation if it fails
+        # (improvements.md R5.5).  Every candidate kept for reporting is
+        # at full rate (scale 1.0) -- the continuation always finishes its
+        # last stage even if an earlier one failed -- and when nothing
+        # converges, the candidate with the smallest residual is reported.
+        if not has_q_spec:
+            continuation = "never"   # nothing to ramp
+
+        candidates = []   # (OptimizeResult, converged, norm) at scale 1.0
+        # Trial states inside the two-phase envelope get the metastable
+        # gas root during the iterations (see
+        # _metastable_gas_inside_envelope); the converged state is checked
+        # against the envelope below, outside this block.
+        with _metastable_gas_inside_envelope():
+            if continuation in ("auto", "never"):
+                candidates.append(run_stage(
+                    x0, 1.0, "direct", stall_exit=(continuation == "auto"),
+                ))
+            if continuation == "always" or (
+                    continuation == "auto" and not candidates[0][1]):
+                x_stage = initial_x(_CONTINUATION_STAGES[0])
+                for scale in _CONTINUATION_STAGES:
+                    stage_result = run_stage(
+                        x_stage, scale, f"continuation {scale:.0%}",
+                        stall_exit=False,
+                    )
+                    x_stage = stage_result[0].x
+                candidates.append(stage_result)
+        ext_scale[0] = 1.0
+
+        sol_obj, converged, residual_norm = min(
+            candidates, key=lambda c: (not c[1], c[2]))
         if not converged:
             warnings.warn(
                 f"Compressible_Network.solve: least_squares did not "
                 f"converge to a root (status={sol_obj.status}, residual "
                 f"norm = {residual_norm:.3e}): {sol_obj.message}",
                 stacklevel=2,
-            )
-
-        if verbose:
-            print(
-                f"Compressible_Network.solve: status={sol_obj.status}, "
-                f"nfev={sol_obj.nfev}, residual norm = {residual_norm:.3e}"
             )
 
         sol = sol_obj.x
@@ -1045,6 +1593,21 @@ class Compressible_Network(Network):
                         stacklevel=2,
                     )
 
+        # The iterations allowed metastable gas roots inside the two-phase
+        # envelope; a converged node state there is outside this solver's
+        # single-phase scope, so say so.
+        two_phase_nodes = [
+            n for i, n in enumerate(node_names)
+            if _inside_envelope(abstract_state, P_arr[i], T_arr[i])
+        ]
+        if two_phase_nodes:
+            warnings.warn(
+                f"Compressible_Network.solve: node(s) {two_phase_nodes!r} "
+                f"lie inside the two-phase envelope at the solution; the "
+                f"single-phase results there are not valid.",
+                stacklevel=2,
+            )
+
         # Recover Q_ext at P-spec nodes from mass balance.
         Q_ext_out = {}
         for i, name in enumerate(node_names):
@@ -1063,6 +1626,7 @@ class Compressible_Network(Network):
         # their own per-component objects (e.g. GUI inline nodes) without
         # caring whether the converged flow ran forward or reverse.
         component_outlet_PT = {}
+        readout_failures = {}   # edge name -> error from the readout walk
         for e_idx, edge in enumerate(self._edges):
             mdot_e = float(mdot_arr[e_idx])
 
@@ -1131,10 +1695,15 @@ class Compressible_Network(Network):
                                     e.P_outlet, e.T_outlet,
                                     T_cric, P_bar, T_c, P_c)
                     recon_failed = True
-                except (RuntimeError, ValueError):
-                    _safe_update_PT(abstract_state,
-                                    P_arr[inlet_i], T_arr[inlet_i],
-                                    T_cric, P_bar, T_c, P_c)
+                    readout_failures[edge.name] = str(e)
+                except (RuntimeError, ValueError) as e:
+                    readout_failures[edge.name] = str(e)
+                    try:
+                        _safe_update_PT(abstract_state,
+                                        P_arr[inlet_i], T_arr[inlet_i],
+                                        T_cric, P_bar, T_c, P_c)
+                    except (RuntimeError, ValueError):
+                        pass   # inlet itself unflashable; keep last state
                     recon_failed = True
                 walked_PT.append((float(abstract_state.p()),
                                   float(abstract_state.T())))
@@ -1145,6 +1714,27 @@ class Compressible_Network(Network):
                 walked_PT = list(reversed(walked_PT))
             component_outlet_PT[edge.name] = walked_PT
 
+        if readout_failures:
+            # Silent before: a still-choked or two-phase converged state
+            # just stamped the failure state onto the remaining components.
+            detail = "; ".join(f"{name}: {msg[:120]}"
+                               for name, msg in readout_failures.items())
+            warnings.warn(
+                f"Compressible_Network.solve: {len(readout_failures)} edge(s) "
+                f"could not be re-walked at the converged state, so their "
+                f"component_outlet_PT entries are partial -- {detail}",
+                stacklevel=2,
+            )
+
+        solve_stats["wall_s"] = time.perf_counter() - t_solve_start
+        solve_stats["infeasible_evals"] = infeasible_evals[0]
+        if verbose:
+            print(
+                f"Compressible_Network.solve: total {solve_stats['wall_s']:.1f} s; "
+                f"edge-walk cache hits {walk_cache_stats['hits']}, "
+                f"misses {walk_cache_stats['misses']}"
+            )
+
         return {
             "P_Pa":               {n: float(P_arr[i]) for i, n in enumerate(node_names)},
             "T_K":                {n: float(T_arr[i]) for i, n in enumerate(node_names)},
@@ -1153,6 +1743,7 @@ class Compressible_Network(Network):
             "Q_ext_mdot_kgs":     Q_ext_out,
             "component_outlet_PT": component_outlet_PT,
             "converged":          bool(converged),
+            "solve_stats":        solve_stats,
         }
 
 
@@ -2160,6 +2751,273 @@ def _test_downhill_injection_well():
     assert dmdot_err < 1e-3
 
 
+def _build_looped_gathering_net():
+    """Small looped gathering system shared by the solver-speed self-tests.
+
+    Topology (two independent loops: A-B-E-D and B-C-E):
+
+        W1 --w1--> A --n1--> B --n2--> C --out--> SALES (P spec)
+                   |         ^ \\        ^
+                  x1        w3  x2      s2
+                   v         |   v      |
+        W2 --w2--> D --s1----+-> E -----+
+                             W3 feeds B
+
+    Three Q-spec supplies at 300 K (5 / 4 / 3 MMSCFD) gather into an
+    8-inch north / south trunk pair with 4-inch cross-connects, delivered
+    to a 100 psig sales node.
+
+    Returns (net, AS, supply_kgs) with supply_kgs = {node: kg/s}.
+    """
+    from compressible_flow import Line_Segment
+    import composition
+
+    AS = composition.define_composition(
+        y_Methane=0.9, y_Ethane=0.05, y_Propane=0.02,
+        y_n_Butane=0.01, y_CarbonDioxide=0.02, eos="PR",
+    )
+    rgh = ureg.Quantity(0.00015, "ft")
+
+    def pipe(name, id_in, length_ft):
+        return Line_Segment(
+            roughness=rgh, id_val=ureg.Quantity(id_in, "inch"),
+            length=ureg.Quantity(length_ft, "ft"),
+            elevation_change=ureg.Quantity(0.0, "ft"), name=name,
+        )
+
+    supplies = {"W1": 5.0, "W2": 4.0, "W3": 3.0}   # MMSCFD
+    net = Compressible_Network()
+    for name, q in supplies.items():
+        net.add_node(name, Q_ext=ureg.Quantity(q, "mmscf/day"), T=300.0)
+    for name in ("A", "B", "C", "D", "E"):
+        net.add_node(name)
+    net.add_node("SALES", P=ureg.Quantity(114.7, "psi"))
+
+    net.add_edge("w1",  "W1", "A",     pipe("w1", 4.026, 5280.0))
+    net.add_edge("w2",  "W2", "D",     pipe("w2", 4.026, 5280.0))
+    net.add_edge("w3",  "W3", "B",     pipe("w3", 4.026, 2640.0))
+    net.add_edge("n1",  "A",  "B",     pipe("n1", 7.981, 10560.0))
+    net.add_edge("n2",  "B",  "C",     pipe("n2", 7.981, 10560.0))
+    net.add_edge("s1",  "D",  "E",     pipe("s1", 7.981, 10560.0))
+    net.add_edge("s2",  "E",  "C",     pipe("s2", 7.981, 10560.0))
+    net.add_edge("x1",  "A",  "D",     pipe("x1", 4.026, 2640.0))
+    net.add_edge("x2",  "B",  "E",     pipe("x2", 4.026, 2640.0))
+    net.add_edge("out", "C",  "SALES", pipe("out", 7.981, 1000.0))
+
+    supply_kgs = {
+        name: _qty_to_mdot_kgs_compressible(
+            ureg.Quantity(q, "mmscf/day"), AS)
+        for name, q in supplies.items()
+    }
+    return net, AS, supply_kgs
+
+
+def _test_looped_gathering_defaults():
+    """improvements.md §5 (R5.2-R5.4): a looped gathering network solves
+    from the defaults alone -- no mdot_init_kgs / P_init / T_init -- and
+    the default path (dense Jacobian, edge-walk memo, linear-theory
+    initial state) lands on the same answer as the alternate path (sparse
+    Jacobian, no memo, a hand-built mass-balanced guess, no
+    continuation)."""
+    global _WALK_CACHE_MAX
+
+    net, AS, sup = _build_looped_gathering_net()
+    res = net.solve(AS, verbose=True)
+    stats = res["solve_stats"]
+    print(f"[looped-defaults] stages: {stats['stages']}")
+    print(f"[looped-defaults] walk cache: {stats['walk_cache']}")
+    assert res["converged"]
+
+    # Mass balance at every junction and at the sales node.
+    m = res["mdot_kgs"]
+    total = sum(sup.values())
+    balance = {
+        "A": m["w1"] - m["n1"] - m["x1"],
+        "B": m["n1"] + m["w3"] - m["n2"] - m["x2"],
+        "C": m["n2"] + m["s2"] - m["out"],
+        "D": m["w2"] + m["x1"] - m["s1"],
+        "E": m["s1"] + m["x2"] - m["s2"],
+    }
+    assert max(abs(v) for v in balance.values()) < 1e-6 * total, balance
+    assert abs(m["out"] - total) < 1e-6 * total
+
+    # Reference: alternate path from a hand-built balanced guess.
+    chord = 0.01 * total
+    guess = {
+        "w1": sup["W1"], "w2": sup["W2"], "w3": sup["W3"],
+        "x1": chord, "x2": chord,
+        "n1": sup["W1"] - chord,
+        "s1": sup["W2"] + chord,
+        "n2": sup["W1"] + sup["W3"] - 2.0 * chord,
+        "s2": sup["W2"] + 2.0 * chord,
+        "out": total,
+    }
+    saved = _WALK_CACHE_MAX
+    _WALK_CACHE_MAX = 0
+    try:
+        ref = net.solve(AS, mdot_init_kgs=guess, sparse_jacobian=True,
+                        continuation="never", verbose=True)
+    finally:
+        _WALK_CACHE_MAX = saved
+    assert ref["converged"]
+    assert ref["solve_stats"]["walk_cache"]["hits"] == 0
+
+    dP = max(abs(res["P_Pa"][n] - ref["P_Pa"][n]) for n in res["P_Pa"])
+    dm = max(abs(res["mdot_kgs"][e] - ref["mdot_kgs"][e]) for e in m)
+    print(f"[looped-defaults] P at A / W1: "
+          f"{res['P_Pa']['A']/6894.757:.3f} / "
+          f"{res['P_Pa']['W1']/6894.757:.3f} psia; "
+          f"max |dP| vs alternate path = {dP:.3e} Pa, max |dmdot| = {dm:.3e} kg/s")
+    assert dP < 1.0
+    assert dm < 1e-6 * total
+
+
+def _test_continuation_always():
+    """improvements.md R5.5: the built-in rate continuation (forced with
+    continuation="always") runs its three stages, finishes at full rate,
+    and reaches the same answer as the direct solve."""
+    net, AS, sup = _build_looped_gathering_net()
+    direct = net.solve(AS, continuation="never")
+    cont = net.solve(AS, continuation="always", verbose=True)
+    stages = cont["solve_stats"]["stages"]
+    print(f"[continuation] stages: "
+          f"{[(s['label'], s['nfev'], s['converged']) for s in stages]}")
+    assert [s["scale"] for s in stages] == list(_CONTINUATION_STAGES)
+    assert all(s["converged"] for s in stages)
+    assert cont["converged"]
+    dP = max(abs(cont["P_Pa"][n] - direct["P_Pa"][n]) for n in cont["P_Pa"])
+    print(f"[continuation] max |dP| vs direct = {dP:.3e} Pa")
+    assert dP < 1.0
+    # Q_ext reported at full rate, not at a continuation stage's scale.
+    assert abs(cont["mdot_kgs"]["out"] - sum(sup.values())) \
+        < 1e-6 * sum(sup.values())
+
+
+def _test_phase_limits_disk_cache():
+    """improvements.md R5.6: _build_phase_limits persists its result to
+    disk, so a new process (simulated here by clearing the in-memory memo)
+    reuses the envelope instead of re-tracing it."""
+    import tempfile
+    import time as _time
+    import compressible_flow as cf
+    import composition
+
+    AS = composition.define_composition(
+        y_Methane=0.95, y_Ethane=0.05, eos="HEOS")
+    saved_env = os.environ.get("HYDRAULICS_CACHE_DIR")
+    saved_memo = dict(cf._PHASE_LIMITS_CACHE)
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["HYDRAULICS_CACHE_DIR"] = tmp
+        try:
+            cf._PHASE_LIMITS_CACHE.clear()
+            t0 = _time.perf_counter()
+            first = cf._build_phase_limits(AS)
+            t_trace = _time.perf_counter() - t0
+            assert os.path.isfile(cf._phase_limits_cache_path())
+
+            T_probe = 0.9 * first[0]
+            bounds_first = cf._dew_bounds(AS, T_probe)
+
+            cf._PHASE_LIMITS_CACHE.clear()   # "new process"
+            cf._DEW_TABLES.clear()
+            t0 = _time.perf_counter()
+            second = cf._build_phase_limits(AS)
+            t_disk = _time.perf_counter() - t0
+            bounds_second = cf._dew_bounds(AS, T_probe)
+        finally:
+            if saved_env is None:
+                os.environ.pop("HYDRAULICS_CACHE_DIR", None)
+            else:
+                os.environ["HYDRAULICS_CACHE_DIR"] = saved_env
+            cf._PHASE_LIMITS_CACHE.clear()
+            cf._PHASE_LIMITS_CACHE.update(saved_memo)
+    print(f"[phase-limits-cache] trace {t_trace:.2f} s, from disk "
+          f"{t_disk*1e3:.1f} ms; limits = {second}; envelope crossings "
+          f"at {T_probe:.1f} K = {bounds_second}")
+    assert second == first
+    assert bounds_first is not None and bounds_second == bounds_first
+    assert t_disk < 1.0
+
+
+def _test_phase_hint_below_cricondentherm():
+    """Below the cricondentherm _safe_update_PT classifies every state from
+    the traced envelope instead of leaving CoolProp to search for the
+    phase: gas below the dew curve and dense/liquid above the bubble /
+    upper dew curve get a phase hint (same root as an unhinted flash), and
+    states inside the envelope are refused at once.  An unhinted PR flash
+    near the bubble branch used to take ~9 s and hung a network solve."""
+    import time as _time
+    import CoolProp.CoolProp as CP
+    import composition
+    from compressible_flow import (
+        _build_phase_limits, _dew_bounds, _safe_update_PT, _ENVELOPE_MARGIN,
+    )
+
+    AS = composition.define_composition(
+        y_Methane=0.9, y_Ethane=0.05, y_Propane=0.02,
+        y_n_Butane=0.01, y_CarbonDioxide=0.02, eos="PR",
+    )
+    limits = _build_phase_limits(AS)
+    T_cric, P_bar = limits[0], limits[1]
+
+    # Gas side: hinted flash reproduces the unhinted root.
+    T = 0.85 * T_cric
+    P_low, P_high = _dew_bounds(AS, T)
+    P_gas = 0.5 * P_low
+    AS.update(CP.PT_INPUTS, P_gas, T)
+    rho_plain = AS.rhomass()
+    _safe_update_PT(AS, P_gas, T, *limits)
+    assert AS.phase() == CP.iphase_gas
+    assert abs(AS.rhomass() - rho_plain) <= 1e-9 * rho_plain
+
+    # Inside the envelope (and inside the margin band): refused at once.
+    for P_in in (math.sqrt(P_low * P_high),
+                 P_low * (1.0 + 0.5 * _ENVELOPE_MARGIN)):
+        t0 = _time.perf_counter()
+        try:
+            _safe_update_PT(AS, P_in, T, *limits)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"state {P_in:.4g} Pa / {T:.1f} K inside "
+                                 f"the envelope was not refused")
+        assert _time.perf_counter() - t0 < 0.1
+
+    # ...except during network iterations, which get the metastable gas
+    # root there so trial steps can pass through the dome smoothly.
+    with _metastable_gas_inside_envelope():
+        t0 = _time.perf_counter()
+        _safe_update_PT(AS, 1.5 * P_low, T, *limits)
+        assert AS.phase() == CP.iphase_gas
+        assert _time.perf_counter() - t0 < 0.1
+    assert _inside_envelope(AS, 1.5 * P_low, T)
+
+    # Dense / liquid side of a cold isotherm: hinted, fast, liquid density.
+    T_cold = 0.6 * T_cric
+    _P_lo_cold, P_bubble = _dew_bounds(AS, T_cold)
+    P_liq = min(2.0 * P_bubble, 0.9 * P_bar)
+    t0 = _time.perf_counter()
+    _safe_update_PT(AS, P_liq, T_cold, *limits)
+    t_liq = _time.perf_counter() - t0
+    assert AS.rhomass() > 200.0 and t_liq < 0.1
+
+    # No state on a coarse trial-state grid falls through to a slow
+    # unhinted flash.
+    worst = 0.0
+    for T_g in range(80, 320, 10):
+        for P_g in (1e4, 1e5, 3e5, 1e6, 3e6, 6e6, 9e6):
+            t0 = _time.perf_counter()
+            try:
+                _safe_update_PT(AS, P_g, float(T_g), *limits)
+            except RuntimeError:
+                pass
+            worst = max(worst, _time.perf_counter() - t0)
+    print(f"[phase-hint] T_cric={T_cric:.1f} K; at {T:.1f} K envelope spans "
+          f"{P_low:.4g}-{P_high:.4g} Pa; liquid flash {t_liq*1e3:.2f} ms; "
+          f"worst grid flash {worst*1e3:.2f} ms")
+    assert worst < 0.5
+
+
 if __name__ == "__main__":
     _test_single_segment_forward()
     print()
@@ -2184,3 +3042,11 @@ if __name__ == "__main__":
     _test_inverse_connector_to_pspec()
     print()
     _test_downhill_injection_well()
+    print()
+    _test_looped_gathering_defaults()
+    print()
+    _test_continuation_always()
+    print()
+    _test_phase_limits_disk_cache()
+    print()
+    _test_phase_hint_below_cricondentherm()
