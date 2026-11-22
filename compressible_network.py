@@ -62,7 +62,7 @@ from network import (
 )
 from compressible_flow import (
     _build_phase_limits, _safe_update_PT, _safe_flowstate_update_PT,
-    _solve_mdot_for_outlet_P, _ideal_gas_G_max,
+    _solve_mdot_for_outlet_P, _subsonic_mdot_bound,
     _metastable_gas_inside_envelope, _inside_envelope,
     FlowState, ChokedFlowError,
 )
@@ -1130,21 +1130,20 @@ class Compressible_Network(Network):
 
             # Multi-component edge: drive an outer brentq over mdot
             # whose forward closure walks the whole chain.
-            # Choke bound: ideal-gas isentropic sonic mass flux at the
-            # smallest component inlet area along the edge.  True choke
+            # Choke bound: loose upper bound on the subsonic mass flow for
+            # the smallest component inlet area along the edge.  True choke
             # under friction is lower; the helper's retreat handles it.
             _safe_update_PT(abstract_state, P_in_e, T_in_e,
                             T_cric, P_bar, T_c, P_c)
-            G_max = _ideal_gas_G_max(abstract_state)
-            A_min = min(c.inlet_area_si for c in edge.components)
-            mdot_choked = G_max * A_min
-
             fs = FlowState(
-                abstract_state, max(mdot_trial, 1.0e-9 * mdot_choked),
+                abstract_state, 0.0,
                 A=node_area[inlet_i], z=z_in_e,
                 T_cricondentherm=T_cric, P_cricondenbar=P_bar,
                 T_critical=T_c, P_critical=P_c,
             )
+            A_min = min(c.inlet_area_si for c in edge.components)
+            mdot_choked = _subsonic_mdot_bound(fs, A_min)
+            fs.mdot = max(mdot_trial, 1.0e-9 * mdot_choked)
 
             def forward_at_mdot(mdot_t):
                 _safe_flowstate_update_PT(fs, P_in_e, T_in_e)
@@ -2906,6 +2905,7 @@ def _test_phase_limits_disk_cache():
         y_Methane=0.95, y_Ethane=0.05, eos="HEOS")
     saved_env = os.environ.get("HYDRAULICS_CACHE_DIR")
     saved_memo = dict(cf._PHASE_LIMITS_CACHE)
+    saved_tables = dict(cf._DEW_TABLES)
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["HYDRAULICS_CACHE_DIR"] = tmp
         try:
@@ -2931,6 +2931,8 @@ def _test_phase_limits_disk_cache():
                 os.environ["HYDRAULICS_CACHE_DIR"] = saved_env
             cf._PHASE_LIMITS_CACHE.clear()
             cf._PHASE_LIMITS_CACHE.update(saved_memo)
+            cf._DEW_TABLES.clear()
+            cf._DEW_TABLES.update(saved_tables)
     print(f"[phase-limits-cache] trace {t_trace:.2f} s, from disk "
           f"{t_disk*1e3:.1f} ms; limits = {second}; envelope crossings "
           f"at {T_probe:.1f} K = {bounds_second}")
@@ -3018,6 +3020,61 @@ def _test_phase_hint_below_cricondentherm():
     assert worst < 0.5
 
 
+def _test_inverse_orifice_below_cricondentherm():
+    """Single-edge network with an Orifice between two P-spec nodes, for a
+    rich gas that is colder than its cricondentherm but below its dew
+    pressure (dry gas): 3 bar, 15 K under a ~307 K cricondentherm.
+
+    The orifice inverse solve needs choked_mass_flux, whose entropy
+    root-search used to be floored at the cricondentherm and so raised
+    TwoPhaseIsentropeError for every such gas; the floor is now the top of
+    the envelope at the pressure in question.  Recovers the mdot of a
+    direct forward Orifice.dP_dT call.
+    """
+    from compressible_flow import Orifice
+    import composition
+
+    AS = composition.define_composition(
+        y_Methane=0.78, y_Ethane=0.10, y_Propane=0.07, y_n_Butane=0.03,
+        y_n_Pentane=0.02, eos="PR",
+    )
+    T_cric, P_bar, T_c, P_c = _build_phase_limits(AS)
+
+    P_vessel_Pa = 3.0e5
+    T_vessel    = T_cric - 15.0
+
+    orifice = Orifice(Di=0.05, Do=0.02, Cd_override=0.62, name="ORF-cold")
+    A_pipe  = math.pi * orifice.Di_si ** 2 / 4.0
+
+    # Forward ground truth, as in _test_inverse_single_relief_valve.
+    mdot_ref = 0.05
+    _safe_update_PT(AS, P_vessel_Pa, T_vessel, T_cric, P_bar, T_c, P_c)
+    fs_ref = FlowState(
+        AS, mdot=mdot_ref, A=A_pipe, z=0.0,
+        T_cricondentherm=T_cric, P_cricondenbar=P_bar,
+        T_critical=T_c, P_critical=P_c,
+    )
+    orifice.dP_dT(fs_ref)
+    P_target = fs_ref.P
+
+    net = Compressible_Network()
+    net.add_node("vessel", P=P_vessel_Pa, T=T_vessel)
+    net.add_node("vent",   P=P_target)
+    net.add_edge("orifice", "vessel", "vent", orifice)
+
+    result = net.solve(AS, mdot_init_kgs=0.02)
+    assert result["converged"]
+
+    mdot_solved = result["mdot_kgs"]["orifice"]
+    rel_err = abs(mdot_solved - mdot_ref) / mdot_ref
+    print(f"[inv-orifice-cold]  T_cric = {T_cric:.1f} K, vessel "
+          f"{P_vessel_Pa/1e5:.1f} bar / {T_vessel:.1f} K, vent "
+          f"{P_target/1e5:.4f} bar")
+    print(f"[inv-orifice-cold]  ground-truth mdot = {mdot_ref:.6f} kg/s, "
+          f"network solve = {mdot_solved:.6f} kg/s, rel err = {rel_err:.2e}")
+    assert rel_err < 1e-4
+
+
 if __name__ == "__main__":
     _test_single_segment_forward()
     print()
@@ -3050,3 +3107,5 @@ if __name__ == "__main__":
     _test_phase_limits_disk_cache()
     print()
     _test_phase_hint_below_cricondentherm()
+    print()
+    _test_inverse_orifice_below_cricondentherm()

@@ -1361,6 +1361,209 @@ per-pipe profiles match to < 1 Pa.
 `results_summary.csv` with the 62-min run's (node pressures agree to
 < 0.001 psi across all benchmark variants so far).
 
+## 6. CoolProp 7.2.0 → 8.0.0 upgrade (2026-11-13)
+
+No solver code had to change.  8.0.0 rebuilt the Python wrapper on
+nanobind and replaced the blind mixture PT flash with a Michelsen
+stability test + phase split
+([release notes](https://github.com/CoolProp/CoolProp/releases),
+[PR #3026](https://github.com/CoolProp/CoolProp/pull/3026)).  Measured
+on the 5-component pipeline gas of
+`_test_phase_hint_below_cricondentherm`, same machine, both versions:
+
+| | 7.2.0 | 8.0.0 |
+|---|---|---|
+| CoolProp errors raised as | `ValueError` | `ValueError` |
+| `CP.iphase_*`, `CP.PT_INPUTS`, `CP.iP` … | plain `int` | arithmetic enums (`==`, hashing, `int()` still work) |
+| `int(CP.PT_INPUTS)`, `int(CP.iDmass)` | 9, 39 | 17, 40 — never hardcode these |
+| HEOS flash at 5 MPa / 300 K, hinted / unhinted | 63 µs / 30 ms | 66 µs / 29 ms |
+| PR flash at 5 MPa / 300 K, hinted / unhinted | 0.6 µs / 0.4 µs | 0.6 µs / 2.3 ms |
+| PR unhinted, 55-state grid 100–330 K, 0.1–9 MPa | 93 s total, 8 failures of ~12 s each | 0.5 s total, no failures |
+| HEOS unhinted, same grid | 1.3 s total, worst 0.06 s | 4.3 s total, worst 1.3 s |
+| PR unhinted inside the dome | single-phase (metastable) root | two-phase state |
+| `PSmass_INPUTS` on a HEOS mixture | `ValueError` | works, 0.4–1.0 s per flash |
+| Mixture `T_critical()` | `ValueError` (2 critical points) | same |
+| `python compressible_network.py` wall time | 43 s | 5 s |
+
+Self-test and textbook results agree between versions to ~1e-7
+relative.
+
+Consequences for the workarounds:
+
+- **Phase hints in `_safe_update_PT`: keep.**  Still ~450× faster than
+  an unhinted HEOS flash, and on PR the unhinted flash is now ~4000×
+  slower than the hinted one because it runs the stability test.
+- **Envelope-table hints / refusal below the cricondentherm: keep.**
+  The ~12 s PR pathologies are gone, but an unhinted HEOS flash near
+  the envelope got slower (up to 1.3 s).
+- **`_metastable_gas_inside_envelope`: now load-bearing on PR too.**
+  On 7.2.0 an unhinted PR flash happened to return the gas root inside
+  the dome; on 8.0.0 it returns a two-phase state.
+- **External T root-solve in `_T_at_P_along_isentrope`: keep.**  PS
+  inputs now work but cost 0.4–1.0 s each.
+- **Scratch-AS envelope build: keep, but the stated reason is not
+  reproduced.**  Five PT updates on the same state after
+  `build_phase_envelope` succeeded on both versions for this mixture.
+
+**Open: 8.0.0 two-phase flash regression in the water-dropout example**
+(`composition.test_define_combination`).  The combined stream is 42 mol%
+water at 288.7 K; 8.0.0's default flash reports it as single-phase gas
+at 350–385 psig while the neighbouring pressures are two-phase.  With
+`CP.set_config_int(CP.MIXTURE_STABILITY_ALGORITHM, 0)` (legacy flash)
+all rows are two-phase and reproduce the 7.2.0 values.  Where both
+converge, the new flash gives ~10 % lower gas water content (e.g.
+21.2 vs 23.7 lb/MMscf at 960 psig).  Not yet checked against a
+reference chart, and not reported upstream.  The hydraulics solvers
+are unaffected (they never use an unhinted two-phase flash).
+
+## 7. Physics review of `compressible_flow.py` (2026-11-15)
+
+A read-through of the whole compressible layer against first principles.
+The pipe ODEs (adiabatic and isothermal), the Heun corrector, the
+`compressible_K` linearization, the `compressible_changing_area_K`
+residuals and Jacobian, `choked_mass_flux`'s stagnation reference, both
+closed forms in the choke diagnostic and the LGE constants were
+re-derived and match the code. The following did not.
+
+### Fixed
+
+24. **[bug, both solvers] ✅ Sharp-contraction K rescaled the wrong way.**
+    `fluids.fittings.contraction_sharp` returns K on the *downstream*
+    (small-pipe) velocity head (0.57 for a reservoir entrance). Both
+    models apply the loss on the upstream head, which needs
+    `K_us = K_ds·(A_us/A_ds)²`; the code multiplied by `(A_ds/A_us)²`,
+    so every contraction loss was too small by β⁸ (256× for a 2:1
+    diameter step). Affected `Contraction_Expansion` and in-profile
+    diameter reductions in `incompressible.py` and `compressible_flow.py`.
+    Check: 0.1 m → 0.05 m, water at 1 m/s upstream, hand value
+    −11,465 Pa (−7,500 Bernoulli, −3,965 loss); the code gave −7,516 Pa
+    and now gives −11,465 Pa. Both models now use one helper each
+    (`_sharp_area_change_K`). Item 21's "agreement within 0.2%" was a
+    model-vs-model comparison, so it held before and after; its
+    contraction row moved from −3,340 Pa to −3,912 Pa in both models.
+    `test_Crane_4_21` models Crane's K = 0.5 entrance as a contraction
+    from 1 m², so its entrance loss was effectively absent: the choked
+    rate went from 1.156e6 scfh (+12.4% vs Crane's 1.028e6) to
+    1.089e6 scfh (+5.9%). Covered by `test_sharp_contraction_loss` in
+    [examples.py](examples.py).
+
+25. **[bug] ✅ `choked_mass_flux` could not run at or below the
+    cricondentherm.** `_T_at_P_along_isentrope` floored its entropy
+    root-search at 1.001·T_cricondentherm. An inlet colder than that put
+    the floor above the upper bracket, and an inlet only slightly warmer
+    put the sonic temperature (≈ 0.87·T0) below it, so both raised
+    `TwoPhaseIsentropeError` even for dry gas far below its dew
+    pressure. That broke every `Orifice` / trimmed-`Valve` inverse solve,
+    and any contraction with throat Mach above ~0.3, for a rich gas at
+    ambient temperature. The floor is now the top of the refused band of
+    the dew table *at the pressure in question* (`_single_phase_T_floor`);
+    the cricondentherm floor remains only when no envelope was traced.
+    Check (78/10/7/3/2 % C1/C2/C3/nC4/nC5, T_cric 307.5 K, inlet 3 bar /
+    292.5 K): sonic point 1.66 bar / 260.1 K, where the dew pressure is
+    4.9 bar; mass flux within 0.4% of the ideal-gas estimate. Covered by
+    `test_choke_below_cricondentherm` in [examples.py](examples.py) and
+    `_test_inverse_orifice_below_cricondentherm` in
+    [compressible_network.py](compressible_network.py). `test_K`'s
+    "Scenario 3 (choked)" had been passing on this false two-phase error
+    (T_cric 260.8 K); it now fails for the intended reason.
+
+26. **[bug] ✅ The choke pre-screen could not fire for constant-area
+    fittings or expansions, and their `ChokedFlowError` payload was the
+    frictionless nozzle flux.** `_choke_pre_screen` compares `fs.mdot`
+    with the sonic flux on the isentrope through the inlet state, whose
+    stagnation enthalpy is built from that same mdot. The inlet state is
+    a point on that curve, so for a throat no smaller than the inlet the
+    test is never true; the ~90-flash march was pure cost for every
+    plain valve, bend and expansion above inlet Mach ~0.3. It now
+    returns at once when `A_throat >= fs.A`. Separately, the
+    bracket-failure branches of `Valve` / `Bend` /
+    `Contraction_Expansion.dmdot_dT` reported `choked_mass_flux` at the
+    pipe area, which ignores the K loss: air at 10 bar / 300 K in a
+    50 mm bore gave 4.98 kg/s for K = 5 against a real limit of
+    2.95 kg/s (inlet Mach 0.37), and 4.73 against 1.92 kg/s for K = 20.
+    They now use `_fanno_choke_mdot` (the feasibility bisection
+    `Line_Segment.dmdot_dT` already used). Network effect:
+    `_test_inverse_relief_from_junction`'s choked K = 20 relief valve
+    went from 0.996 to 0.504 kg/s. `test_dmdot_dT_choke_raises` now
+    checks that the forward solve passes at 0.98× the reported choke and
+    fails at 1.05×. Three related fixes were needed to make the
+    bisection honest:
+    - *Supersonic-root capture.* For a large loss (K ≈ 20 dropping more
+      than about half the inlet pressure) the linearized initial guess
+      over-shot far enough that Newton landed on the supersonic root
+      while the subsonic one still existed, so the K = 20 fitting above
+      stopped solving at outlet Mach 0.52. `compressible_changing_area_K`
+      now restarts from the ideal-gas subsonic twin of a supersonic
+      result (`_subsonic_twin_PT`); the same fitting solves to outlet
+      Mach ~0.79. It also keeps a negative-pressure initial guess
+      physical so a far-past-choke call fails with a "no subsonic outlet
+      state" message instead of a refused flash.
+    - *Upper bracket.* `_ideal_gas_G_max(static state)·A` is not an
+      upper bound for a constant-area component: it corresponds to inlet
+      Mach ~0.58, and a low-loss bend or short pipe passes more. The
+      inverse solves now bracket with `_subsonic_mdot_bound` (sonic
+      inlet; 2× the ideal throat flux for contractions), also in the
+      network's multi-component inverse walker, and `_fanno_choke_mdot`
+      refuses to report a "choke" if its upper bound turns out feasible.
+    - *Bend K.* `Bend.dmdot_dT` located the choke with the K frozen at
+      its first mdot seed; it now re-evaluates K(Re) at every trial.
+
+27. **[bug] ✅ `adiabatic_expansion_solver` could return unconverged
+    with a stale state.** The Newton step divided by Cp alone, leaving
+    out the kinetic term `−(v²/ρ)(∂ρ/∂T)_P`, so near Mach 1 each step
+    over-shot by ~30%; when the 8 iterations ran out it returned
+    silently with `fs.AS` one step behind. It now uses the full
+    derivative and raises on non-convergence. This is the choked-branch
+    outlet state of `compressible_dA`.
+
+28. **[polish] ✅** The R7 choke diagnostic skipped inlet Mach ≤ 0.01,
+    the regime in which a long line runs out of pressure (fLmax/D ≈
+    7,700 there); the cutoff is now 1e-4. Module and class docstrings
+    brought up to date; isothermal dP/dL comment sign corrected.
+
+### Open
+
+29. **[gap, network] Kinetic energy is dropped at nodes.**
+    - The junction energy balance in `Compressible_Network.solve` mixes
+      static enthalpies (`walked_h_out`, `h_node`). With unequal areas or
+      a flow split the error is Δ(v²/2)/Cp: ~0.2 K at 30 m/s, ~9 K at
+      Mach 0.5.
+    - An edge's inlet gets `_area_match` from the node area, but its
+      walked outlet pressure is compared with the node pressure with no
+      area conversion, so a node joining a 2" and a 4" pipe treats the
+      two flow directions differently.
+    - A source node with no `diameter=` is taken as static at the first
+      component's area. For a vessel or header that overstates the
+      stagnation pressure by ~6% at inlet Mach 0.3; give reservoir nodes
+      a large diameter. A post-solve warning for a P-spec source with an
+      inferred area and Mach above ~0.2 would be cheap.
+
+30. **[decision] `_area_match` between components is lossless.** A 2"
+    valve feeding a 4" pipe recovers pressure as an ideal diffuser,
+    while the same step inside a `Line_Segment` profile carries the
+    sharp-edge K (item 21). Either document it, or apply
+    `_sharp_area_change_K` for component-to-component steps and keep
+    node-to-component isentropic.
+
+31. **[gap] Forward-walk choke of plain K fittings is still a generic
+    failure.** Past its limit a plain valve / bend raises
+    `RuntimeError("root solver did not converge")`, which `walk_edge`
+    turns into the flat `_WALK_FAIL_P_PA` wall rather than the graded
+    `ChokedFlowError` penalty. Only contractions and throats raise
+    `ChokedFlowError` on the forward path.
+
+32. **[gap, no source yet] Orifice and contraction choke area.**
+    `Orifice` chokes at a fixed `Cd·A_bore`; a thin square-edged plate
+    does not choke sharply because the vena contracta widens as the
+    back-pressure falls, so its choked flow is probably under-predicted.
+    `Contraction_Expansion` screens choke at the geometric downstream
+    area with no vena contracta allowance. No openly accessible
+    reference for the magnitude has been located yet.
+
+33. **[polish] Line references in §1 and §3 of this file are stale**
+    (they predate the `FlowState` refactor); the function names are
+    still right.
+
 ## Cross-cutting themes
 
 - **Linearizations at inlet conditions are pervasive** (compressible_K,

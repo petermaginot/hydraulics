@@ -530,8 +530,10 @@ def test_contraction_expansion():
     for i in WTs:
         ID = OD - i*2
         K_ds = fluids.fittings.contraction_sharp(Di1=ID, Di2=ID_min)
-        Kcont    = K_ds * (ID_min / ID) ** 4
-    
+        # fluids returns the contraction K w.r.t. the downstream (smaller)
+        # pipe; convert to the upstream velocity head: K_us = K_ds*(A_us/A_ds)^2.
+        Kcont    = K_ds * (ID / ID_min) ** 4
+
         # Expansion: fluids returns K w.r.t. upstream velocity directly.
         Kexp = fluids.fittings.diffuser_sharp(Di1=ID_min, Di2=ID)
         print(f'WT:{i},K contraction: {Kcont}, K expansion: {Kexp}')
@@ -845,6 +847,19 @@ def test_dmdot_dT_choke_raises():
     # 100 psi inlet -- subsonic resolution must fail.
     P2_below_choke = 1.0e3
 
+    def forward_passes(component, mdot):
+        """True if the component's forward solve has a subsonic solution
+        at this mdot from the test inlet state."""
+        _safe_update_PT(AS, P_in, T_in, *phase_limits)
+        fs.A    = A_pipe
+        fs.z    = 0.0
+        fs.mdot = mdot
+        try:
+            component.dP_dT(fs)
+            return True
+        except (RuntimeError, ValueError):
+            return False
+
     def assert_chokes(label, component):
         _safe_update_PT(AS, P_in, T_in, *phase_limits)
         fs.A    = A_pipe
@@ -857,10 +872,26 @@ def test_dmdot_dT_choke_raises():
                 f"{label}: ChokedFlowError raised but mdot_choked is non-positive "
                 f"({exc.mdot_choked!r})"
             )
+            # The reported choke must be the component's own limit (K loss
+            # included), not the frictionless nozzle flux at the pipe area:
+            # the forward solve passes just below it and fails just above.
+            Ma_in = exc.mdot_choked / (rho_in * a_in * A_pipe)
+            assert forward_passes(component, 0.98 * exc.mdot_choked), (
+                f"{label}: forward solve fails below the reported choke"
+            )
+            assert not forward_passes(component, 1.05 * exc.mdot_choked), (
+                f"{label}: forward solve still passes 5% above the reported "
+                f"choke -- mdot_choked is not the component's limit"
+            )
             print(f"  {label:13s}: ChokedFlowError raised, "
-                  f"mdot_choked={exc.mdot_choked:.4g} kg/s")
+                  f"mdot_choked={exc.mdot_choked:.4g} kg/s "
+                  f"(inlet Ma={Ma_in:.3f}; forward solve passes at 0.98x, "
+                  f"fails at 1.05x)")
         else:
             raise AssertionError(f"{label}: ChokedFlowError not raised")
+
+    rho_in = AS.rhomass()
+    a_in   = AS.speed_sound()
 
     assert_chokes("Plain Valve", Compressible_Valve(Di=ID, K=10.0))
     assert_chokes("Bend",        Compressible_Bend(Di=ID, ang_deg=90.0, bend_dias=3.0))
@@ -1579,6 +1610,147 @@ def test_line_segment_step_loss_vs_incompressible():
     print(f"  [{'OK  ' if all_ok else 'FAIL'}] step loss consistent across models")
 
 
+def test_sharp_contraction_loss():
+    """A sharp contraction must lose K_ds velocity heads of the DOWNSTREAM
+    (small) pipe, where K_ds is what fluids.fittings.contraction_sharp
+    returns.  Both models apply the loss on the upstream velocity head, so
+    they need K_us = K_ds * (A_us/A_ds)^2.
+
+    1. Incompressible Contraction_Expansion, water, 4" -> 2" (ID 0.1 m ->
+       0.05 m), 1 m/s upstream.  Hand value:
+           dP = (rho/2)*(v1^2 - v2^2) - K_ds*(rho/2)*v2^2
+       with v2 = 4*v1 = 4 m/s and K_ds = 0.4956:
+           dP = -7500 - 3965 = -11465 Pa.
+       Expected: code matches to round-off.
+    2. Compressible Contraction_Expansion, methane-rich gas at 20 bar /
+       300 K, Ma ~ 0.03 in the small bore, against the incompressible
+       component at the inlet density.  Expected: within 1%.
+    """
+    import fluids.fittings
+
+    D1, D2 = 0.1, 0.05
+    A1 = math.pi * D1 ** 2 / 4.0
+    A2 = math.pi * D2 ** 2 / 4.0
+    geom = dict(Di_US=ureg.Quantity(D1, "m"), Di_DS=ureg.Quantity(D2, "m"))
+    K_ds = fluids.fittings.contraction_sharp(Di1=D1, Di2=D2)
+
+    print("Sharp contraction 0.1 m -> 0.05 m "
+          f"(fluids contraction_sharp K = {K_ds:.4f}, downstream basis):")
+
+    # 1. Incompressible against the hand calculation.
+    rho, v1 = 1000.0, 1.0
+    v2      = v1 * A1 / A2
+    dP_hand = 0.5 * rho * (v1 ** 2 - v2 ** 2) - K_ds * 0.5 * rho * v2 ** 2
+    water   = Incompressible_Fluid(density=rho, viscosity=1.0e-3)
+    dP_inc  = Incompressible_Contraction_Expansion(**geom).dP(
+        water, ureg.Quantity(rho * v1 * A1, "kg/s"))
+    ok_inc = abs(dP_inc / dP_hand - 1.0) < 1e-9
+    print(f"  incompressible, water at 1 m/s upstream: dP={dP_inc:.1f} Pa, "
+          f"hand value {dP_hand:.1f} Pa  [{'OK  ' if ok_inc else 'FAIL'}]")
+
+    # 2. Compressible against incompressible in the low-Mach limit.
+    P_in, T_in = 20e5, 300.0
+    AS = composition.define_composition(
+        y_Methane=0.95, y_Ethane=0.04, y_CarbonDioxide=0.01, eos="HEOS",
+    )
+    phase_limits = _build_phase_limits(AS)
+    _safe_update_PT(AS, P_in, T_in, *phase_limits)
+    rho_in = AS.rhomass()
+    mdot   = 0.03 * AS.speed_sound() * rho_in * A2
+    gas    = Incompressible_Fluid(density=rho_in, viscosity=AS.viscosity())
+    fs = FlowState(
+        AS, mdot=mdot, A=A1, z=0.0,
+        T_cricondentherm=phase_limits[0], P_cricondenbar=phase_limits[1],
+        T_critical=phase_limits[2],       P_critical=phase_limits[3],
+    )
+    Compressible_Contraction_Expansion(**geom).dP_dT(fs)
+    dP_comp    = fs.P - P_in
+    dP_inc_gas = Incompressible_Contraction_Expansion(**geom).dP(
+        gas, ureg.Quantity(mdot, "kg/s"))
+    rel = dP_comp / dP_inc_gas - 1.0
+    ok_comp = abs(rel) < 0.01
+    print(f"  compressible, methane mix at Ma~0.03: dP={dP_comp:.2f} Pa, "
+          f"incompressible {dP_inc_gas:.2f} Pa, rel={rel:+.4%}  "
+          f"[{'OK  ' if ok_comp else 'FAIL'}]")
+    assert ok_inc and ok_comp
+
+
+def test_choke_below_cricondentherm():
+    """Choke calculations must work for a gas that is colder than its
+    cricondentherm but below its dew pressure (dry gas) -- the normal state
+    of a rich gathering gas at ambient temperature and low pressure.
+
+    Rich gas (78% C1, 10% C2, 7% C3, 3% nC4, 2% nC5) at 3 bar and 15 K
+    below its cricondentherm (~307 K).  The isentrope to the sonic point
+    (~1.7 bar, ~260 K) stays well below the dew pressure, so:
+
+    1. choked_mass_flux returns, with the throat on the gas side of the
+       envelope and a mass flux within 10% of the ideal-gas estimate.
+    2. An orifice inverse solve (Orifice.dmdot_dT) recovers the mass flow of
+       a forward Orifice.dP_dT walk.  Expected: relative error < 1e-3.
+
+    Before the fix the entropy root-search was floored at the
+    cricondentherm, so both raised TwoPhaseIsentropeError.
+    """
+    from compressible_flow import (
+        choked_mass_flux, _ideal_gas_G_max, _dew_bounds,
+    )
+
+    AS = composition.define_composition(
+        y_Methane=0.78, y_Ethane=0.10, y_Propane=0.07, y_n_Butane=0.03,
+        y_n_Pentane=0.02, eos="HEOS",
+    )
+    phase_limits = _build_phase_limits(AS)
+    T_cric = phase_limits[0]
+    P_in, T_in = 3.0e5, T_cric - 15.0
+
+    Di, Do  = 0.05, 0.02
+    A_pipe  = math.pi * Di ** 2 / 4.0
+    A_bore  = math.pi * Do ** 2 / 4.0
+
+    def fs_at_inlet(mdot):
+        _safe_update_PT(AS, P_in, T_in, *phase_limits)
+        return FlowState(
+            AS, mdot=mdot, A=A_pipe, z=0.0,
+            T_cricondentherm=phase_limits[0], P_cricondenbar=phase_limits[1],
+            T_critical=phase_limits[2],       P_critical=phase_limits[3],
+        )
+
+    print(f"Choke below the cricondentherm (T_cric={T_cric:.1f} K, inlet "
+          f"{P_in/1e5:.1f} bar / {T_in:.1f} K, dew pressure at inlet T = "
+          f"{_dew_bounds(AS, T_in)[0]/1e5:.1f} bar):")
+
+    # 1. Real-gas choke through the bore area.
+    fs = fs_at_inlet(1.0e-3)
+    G_ideal = _ideal_gas_G_max(AS)
+    mdot_choked, P_star, T_star, *_ = choked_mass_flux(fs, A_throat=A_bore)
+    rel_G = mdot_choked / (G_ideal * A_bore) - 1.0
+    P_dew_star = _dew_bounds(AS, T_star)[0]
+    ok_choke = abs(rel_G) < 0.10 and P_star < P_dew_star
+    print(f"  choked_mass_flux: mdot*={mdot_choked:.4f} kg/s, "
+          f"P*={P_star/1e5:.3f} bar, T*={T_star:.1f} K "
+          f"(dew pressure there {P_dew_star/1e5:.2f} bar); "
+          f"vs ideal-gas estimate {rel_G:+.2%}  "
+          f"[{'OK  ' if ok_choke else 'FAIL'}]")
+
+    # 2. Orifice forward / inverse round trip at half the choked flow.
+    orifice  = Compressible_Orifice(Di=ureg.Quantity(Di, "m"),
+                                    Do=ureg.Quantity(Do, "m"),
+                                    Cd_override=0.62)
+    mdot_ref = 0.5 * 0.62 * mdot_choked
+    fs = fs_at_inlet(mdot_ref)
+    orifice.dP_dT(fs)
+    P2 = fs.P
+    fs = fs_at_inlet(0.5 * mdot_ref)
+    orifice.dmdot_dT(fs, P2=P2)
+    rel_m = fs.mdot / mdot_ref - 1.0
+    ok_orifice = abs(rel_m) < 1e-3
+    print(f"  orifice: forward mdot={mdot_ref:.4f} kg/s -> P2={P2/1e5:.4f} bar; "
+          f"inverse recovers mdot={fs.mdot:.4f} kg/s, rel={rel_m:+.2e}  "
+          f"[{'OK  ' if ok_orifice else 'FAIL'}]")
+    assert ok_choke and ok_orifice
+
+
 def test_pipe_segment_convergence_order():
     """Verify the Heun (trapezoidal) predictor-corrector in
     compressible_pipe_segment integrates at better than first order.
@@ -2020,6 +2192,14 @@ if __name__ == "__main__":
     # print('--------------------------------------------------------')
     # print('\nLine_Segment in-profile diameter step loss vs incompressible')
     # test_line_segment_step_loss_vs_incompressible()
+
+    # print('--------------------------------------------------------')
+    # print('\nSharp contraction loss: hand value, compressible vs incompressible')
+    # test_sharp_contraction_loss()
+
+    # print('--------------------------------------------------------')
+    # print('\nChoke and orifice inverse solve below the cricondentherm')
+    # test_choke_below_cricondentherm()
 
     # print('--------------------------------------------------------')
     # print('\ncompressible_pipe_segment Heun integrator convergence order')

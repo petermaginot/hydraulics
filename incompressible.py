@@ -82,6 +82,28 @@ from component_classes import (
 _GRAVITY_MS2 = 9.80665   # m/s^2, standard gravity (matches compressible_flow)
 
 
+def _sharp_area_change_K(Di_in, Di_out):
+    """Loss coefficient for an abrupt contraction or expansion between
+    circular pipes, referenced to the UPSTREAM velocity head:
+
+        dP_loss = -K * (1/2) * rho * v_in^2
+
+    Contraction: fluids.fittings.contraction_sharp() returns K w.r.t. the
+    downstream (smaller-pipe) velocity head.  The loss is the same either
+    way, K_us * v_in^2 = K_ds * v_out^2, and v_out / v_in = A_in / A_out, so
+    K_us = K_ds * (A_in/A_out)^2 = K_ds * (Di_in/Di_out)^4  (larger than K_ds).
+    Expansion: fluids.fittings.diffuser_sharp() is already w.r.t. the
+    upstream (smaller-pipe) velocity head.
+
+    Same convention as compressible_flow._sharp_area_change_K (which takes
+    areas), so the two models agree in the low-Mach limit.
+    """
+    if Di_in > Di_out:
+        K_ds = fluids.fittings.contraction_sharp(Di1=Di_in, Di2=Di_out)
+        return K_ds * (Di_in / Di_out) ** 4
+    return fluids.fittings.diffuser_sharp(Di1=Di_in, Di2=Di_out)
+
+
 # ---------------------------------------------------------------------------
 # Incompressible_Fluid class
 # ---------------------------------------------------------------------------
@@ -353,20 +375,10 @@ class Line_Segment(Base_Line_Segment):
                     Di_in  = math.sqrt(4.0 * area_in  / math.pi)
                     Di_out = math.sqrt(4.0 * area_out / math.pi)
 
-                    if Di_in > Di_out:
-                        # Contraction: K expressed w.r.t. downstream velocity;
-                        # convert to upstream reference for consistent sign.
-                        K_ds  = fluids.fittings.contraction_sharp(
-                            Di1=Di_in, Di2=Di_out
-                        )
-                        K_us  = K_ds * (Di_out / Di_in) ** 4   # (A_out/A_in)^2
-                        dP_loss = -K_us * 0.5 * rho * v_in ** 2
-                    else:
-                        # Expansion: K expressed w.r.t. upstream velocity.
-                        K_us    = fluids.fittings.diffuser_sharp(
-                            Di1=Di_in, Di2=Di_out
-                        )
-                        dP_loss = -K_us * 0.5 * rho * v_in ** 2
+                    # K referenced to the upstream (v_in) velocity head for
+                    # both contractions and expansions.
+                    K_us    = _sharp_area_change_K(Di_in, Di_out)
+                    dP_loss = -K_us * 0.5 * rho * v_in ** 2
 
                 P_cur += dP_bernoulli + dP_loss
 
@@ -1146,14 +1158,9 @@ class Contraction_Expansion(Base_Contraction_Expansion):
 
         if abs(Di_US - Di_DS) < 1e-12:
             dP_loss = 0.0
-        elif Di_US > Di_DS:
-            # Contraction: K w.r.t. downstream velocity; convert to upstream.
-            K_ds    = fluids.fittings.contraction_sharp(Di1=Di_US, Di2=Di_DS)
-            K_us    = K_ds * (A_DS / A_US) ** 2
-            dP_loss = -K_us * 0.5 * rho * v_US ** 2
         else:
-            # Expansion: K w.r.t. upstream velocity.
-            K_us    = fluids.fittings.diffuser_sharp(Di1=Di_US, Di2=Di_DS)
+            # K referenced to the upstream velocity head (either direction).
+            K_us    = _sharp_area_change_K(Di_US, Di_DS)
             dP_loss = -K_us * 0.5 * rho * v_US ** 2
 
         return dP_bernoulli + dP_loss
@@ -1199,13 +1206,9 @@ class Contraction_Expansion(Base_Contraction_Expansion):
         A_US = math.pi * Di_US ** 2 / 4.0
         A_DS = math.pi * Di_DS ** 2 / 4.0
 
-        if Di_US > Di_DS:
-            K_ds = fluids.fittings.contraction_sharp(Di1=Di_US, Di2=Di_DS)
-            K_us = K_ds * (A_DS / A_US) ** 2
-        else:
-            K_us = fluids.fittings.diffuser_sharp(Di1=Di_US, Di2=Di_DS)
+        K_us = _sharp_area_change_K(Di_US, Di_DS)
 
-        beta      = (1.0 / A_US ** 2 - 1.0 / A_DS ** 2) - K_us / A_US ** 2
+        beta     = (1.0 / A_US ** 2 - 1.0 / A_DS ** 2) - K_us / A_US ** 2
         dP_static = P_outlet - P_inlet
         Q_squared = 2.0 * dP_static / (rho * beta)
         if Q_squared <= 0.0:

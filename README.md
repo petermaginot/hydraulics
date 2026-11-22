@@ -18,6 +18,46 @@ Pipeline branches can be wired in series and/or parallel via the helpers in `par
 
 Most quantities accept [pint](https://pint.readthedocs.io/) `Quantity` inputs for unit-safe entry, and the unit registry includes custom standard-volume units (`scm`, `scf`, `mscf`, `mmscf`) defined as mole equivalents so they can be supplied directly as flow rates.
 
+## Dependencies
+
+Python 3.12+ (tested on 3.13). Versions listed are those the code has been tested with.
+
+**Core (solver and component layers)**
+
+| Package | Tested version | Used for |
+|---|---|---|
+| [CoolProp](https://coolprop.org/) | 8.0.0 | `AbstractState` thermodynamics and phase envelope (compressible layer, `composition.py`) |
+| [fluids](https://fluids.readthedocs.io/) | 1.3.0 | Friction factors, fitting K values, flow-meter/orifice correlations |
+| [pint](https://pint.readthedocs.io/) | 0.25.3 | Unit handling at public boundaries |
+| [numpy](https://numpy.org/) | 2.4.4 | Numerics |
+| [scipy](https://scipy.org/) | 1.17.1 | Root finding (`brentq`, `root`) |
+
+I have to give major credit to the CoolProp and Python fluids libraries in particular. CoolProp is an equation of state package that makes it wonderfully easy to perform rigorous thermodynamic calculations for mixtures of common gases. There's no way I would have been able to put this together without this library.
+
+The author of the Python fluids library has done the work of assembling hundreds of fluid mechanics correlations into an easy-to-use library, making the application of these correlations in this library far easier and more legible.
+
+**Optional**
+
+| Package | Tested version | Used for |
+|---|---|---|
+| [ht](https://ht.readthedocs.io/) | 1.2.0 | Gnielinski heat-transfer calculator in `heat.py` |
+| [matplotlib](https://matplotlib.org/) | 3.10.8 | Plotting in `examples.py`, `heat.py`, `utilities.py` |
+
+**GUI (`python run_gui.py`)**
+
+| Package | Tested version | Used for |
+|---|---|---|
+| [PySide6](https://doc.qt.io/qtforpython-6/) | 6.11.1 | Qt GUI framework |
+| [NodeGraphQt](https://github.com/jchanvfx/NodeGraphQt) | 0.6.44 | Network canvas (needs the `gui/_compat.py` shim on Python ≥ 3.12) |
+| [pyqtgraph](https://www.pyqtgraph.org/) | 0.14.0 | GUI plots |
+| [packaging](https://packaging.pypa.io/) | 26.1 | `LooseVersion` replacement in `gui/_compat.py` |
+
+Install everything with:
+
+```
+pip install CoolProp fluids pint numpy scipy ht matplotlib PySide6 NodeGraphQt pyqtgraph packaging
+```
+
 ---
 
 ## Base component classes — [component_classes.py](component_classes.py)

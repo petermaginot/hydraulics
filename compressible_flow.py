@@ -7,39 +7,50 @@ pressure and temperature profiles along gas pipelines.  CoolProp AbstractState
 objects are used throughout for real-gas equation-of-state calculations, so
 any fluid or mixture supported by CoolProp can be used without modification.
 
-The component classes (Line_Segment, Bend, Contraction_Expansion) inherit
-geometry storage and CSV-loading logic from the base classes in
-component_classes.py, adding compressible-flow dP_dT() methods that update a
-CoolProp AbstractState in-place as conditions evolve along the pipe.
+The component classes inherit geometry storage and CSV-loading logic from the
+base classes in component_classes.py.  Each adds a dP_dT(fs) method (given
+mass flow, calculate outlet pressure/temperature) and a dmdot_dT(fs, P2) method (given
+outlet pressure, solve for mass flow (and temperature)).  Both take a FlowState -- the static
+CoolProp AbstractState bundled with mdot, local flow area, and elevation --
+and mutate it in place.
 
 Classes
 -------
+FlowState
+    Flowing-fluid state at one location: AbstractState at the static (P, T),
+    mdot, flow area, elevation, and cached phase-envelope limits.
+
 Line_Segment  (inherits Base_Line_Segment)
-    Adds dP_dT() for compressible flow.  Steps through consecutive profile
-    point pairs via compressible_pipe_segment(), applying an abrupt
-    contraction/expansion (sharp-edge K loss) at inter-slice diameter
-    changes.  Updates the
-    AbstractState in place and returns a list of (distance, pressure,
-    temperature, velocity) tuples for profile plotting.
+    Steps through consecutive profile point pairs via
+    compressible_pipe_segment(), applying an abrupt contraction/expansion
+    (sharp-edge K loss) at inter-slice diameter changes.  dP_dT() returns a
+    list of (distance, pressure, temperature, velocity) tuples for profile
+    plotting.
 
 Bend  (inherits Base_Bend)
-    Adds dP_dT() using fluids.fittings.bend_rounded() to obtain K, then
-    delegates to compressible_K().
+    Uses fluids.fittings.bend_rounded() to obtain K, then delegates to
+    compressible_K().
 
 Valve  (inherits Base_Valve)
-    Adds dP_dT() using the pre-computed K-factor stored on the instance,
-    delegating to compressible_K().
+    Uses the K-factor stored on the instance.  Without a trim constriction
+    it delegates to compressible_changing_area_K(); with minimum_diameter
+    set it delegates to compressible_dA() (isentropic acceleration to the
+    throat, K-loss recovery to the pipe).
 
 CheckValve  (inherits Base_CheckValve)
-    Adds dP_dT() identical to Valve's, using the forward-flow K-factor
-    stored on the instance.  Carries check_valve=True from the base class,
-    so network._reversed_component substitutes K=1e9 under reverse flow
-    and the valve presents near-infinite resistance.
+    Forward flow identical to Valve.  Reverse flow is a network-level
+    concern: the network solver seals a check-valve edge at exactly zero
+    flow and never walks it in reverse.
 
 Contraction_Expansion  (inherits Base_Contraction_Expansion)
-    Adds dP_dT() using fluids.fittings.contraction_sharp() or
-    diffuser_sharp() to obtain K, then delegates to
+    Uses fluids.fittings.contraction_sharp() or diffuser_sharp() to obtain
+    K (referenced to the upstream velocity head), then delegates to
     compressible_changing_area_K().
+
+Orifice  (inherits Base_Orifice)
+    Square-edged orifice plate.  Discharge coefficient from the
+    Reader-Harris-Gallagher correlation via the python fluids library (or Cd_override), converted to K,
+    then compressible_dA() with a throat of Cd * bore area.
 
 Module-level functions
 ----------------------
@@ -60,27 +71,40 @@ _safe_update_PT(AS, P, T, ...)
     Call AS.update(PT_INPUTS, P, T) with an explicit phase hint when the
     state is determinably outside the two-phase region, bypassing CoolProp's
     internal phase-stability analysis to avoid false two-phase detection.
+    Refuses states inside the traced two-phase envelope.
 
-compressible_changing_area(abstract_state, mdot, A_in, A_out)
-    Isentropic pressure and temperature correction for a compressible fluid
-    passing through a change in flow area.  Uses the area-Mach relation to
-    find the subsonic outlet Mach number, then recovers static conditions
-    from total-condition ratios.
+choked_mass_flux(fs, A_throat, A_outlet=None)
+    Real-gas choked mass flow through a throat: marches the isentrope from
+    the inlet stagnation state to the point where velocity equals the speed
+    of sound.
 
-compressible_changing_area_K(abstract_state, mdot, A_in, A_out, K)
-    Outlet conditions for an area change with a known loss coefficient K.
-    Solves the simultaneous stagnation-enthalpy and entropy-generation
-    balance equations via scipy.optimize.root, using the isentropic result
-    as the initial guess.
+compressible_changing_area(fs, A_out)
+    Ideal-gas isentropic pressure and temperature for a change in flow
+    area.  Uses the area-Mach relation to find the subsonic outlet Mach
+    number, then recovers static conditions from total-condition ratios.
+    Initial-guess generator for compressible_changing_area_K.
 
-compressible_K(abstract_state, mdot, flow_area, K)
+compressible_changing_area_K(fs, A_out, K=0.0, e_loss=None)
+    Outlet conditions for an area change with a known loss coefficient K
+    (or mechanical energy loss e_loss).  Solves the simultaneous
+    stagnation-enthalpy and entropy-generation balance equations with a
+    damped Newton iteration (scipy.optimize.root as fallback).
+
+compressible_K(fs, K)
     Outlet conditions for a constant-area fitting with a known loss
     coefficient K.  Applies a single-step analytical result from the
     combined energy, continuity, entropy, and EOS derivation, then corrects
-    temperature to satisfy the stagnation-enthalpy balance. As of this writing,
-    the single-step is taken based on inlet conditions, so this function is only 
-    accurate for relatively small pressure changes (<5% ish) where properties do
-    not appreciably change across the fitting.
+    temperature to satisfy the stagnation-enthalpy balance.  The single step
+    is taken at inlet conditions, so above a ~5% pressure change its accuracy degrades 
+    and it instead hands over to compressible_changing_area_K (which is far more 
+    computationally intensive but more accurate).
+
+compressible_dA(fs, A_throat, K=0.0, A2=None, P2=None)
+    Fitting with an internal constriction, like a reduced port valve or control valve.
+    This function models it as isentropic acceleration to the
+    throat, then K-loss recovery to the outlet area.  Solves for the outlet
+    pressure (P2 omitted) or for the mass flow (P2 given), including the
+    choked branch.
 
 compressible_pipe_segment(fs, dL, dz, D_h, roughness, ...)
     Core compressible pipe-flow integration over a single pipe slice.
@@ -259,17 +283,21 @@ def _sharp_area_change_K(A_in, A_out):
     the areas.
 
     Contraction: fluids.fittings.contraction_sharp() returns K w.r.t. the
-    downstream velocity, so it is rescaled by (A_out/A_in)^2.
+    downstream (smaller-pipe) velocity head.  The loss is the same either
+    way, K_us * v_in^2 = K_ds * v_out^2, and v_out / v_in = A_in / A_out
+    (at the inlet density), so K_us = K_ds * (A_in/A_out)^2 -- larger than
+    K_ds, because the upstream velocity head is the smaller one.
     Expansion: fluids.fittings.diffuser_sharp() is already w.r.t. upstream.
 
     Same K the incompressible Line_Segment applies at profile diameter steps
-    (incompressible.py), so the two models agree in the low-Mach limit.
+    (incompressible._sharp_area_change_K), so the two models agree in the
+    low-Mach limit.
     """
     Di_in  = math.sqrt(4.0 * A_in  / math.pi)
     Di_out = math.sqrt(4.0 * A_out / math.pi)
     if Di_in > Di_out:
-        K_ds = fluids.fittings.contraction_sharp(Di1=Di_in, Di2=Di_out)
-        return K_ds * (A_out / A_in) ** 2
+        K_ds = fluids.fittings.contraction_sharp(Di1=Di_in, Di2=Di_out)  #fluids library returns downstream K
+        return K_ds * (A_in / A_out) ** 2 #convert to upstream
     return fluids.fittings.diffuser_sharp(Di1=Di_in, Di2=Di_out)
 
 
@@ -357,7 +385,10 @@ def _line_segment_choke_diagnostic(fs, profile, roughness, isothermal, mu, name)
         # Skip stagnant or already-choked: the existing reactive gate
         # in compressible_pipe_segment handles Ma >= 0.98 with a clear
         # RuntimeError; stagnant flow has no choke risk worth warning.
-        if Ma_in <= 0.01 or Ma_in >= 0.98:
+        # The lower cutoff is deliberately tiny: a long line runs out of
+        # pressure at a low inlet Mach (fLmax/D ~ 1/(k*Ma^2), about 7,700
+        # at Ma_in = 0.01), which is exactly the case worth a warning.
+        if Ma_in <= 1e-4 or Ma_in >= 0.98:
             return
 
         AS    = fs.AS
@@ -667,12 +698,10 @@ class Line_Segment(Base_Line_Segment):
         A0 = fs.A
         z0 = fs.z
 
-        # Crude upper bound: ideal-gas isentropic sonic mass flux at the
-        # smallest profile area.  True Fanno choke under friction is
-        # lower; the helper's retreat handles the gap.
-        G_max = _ideal_gas_G_max(fs.AS)
+        # Loose upper bound on the subsonic mass flow.  True Fanno choke
+        # under friction is lower; the helper's retreat handles the gap.
         A_min = min(p[3] for p in self.profile)
-        mdot_choked = G_max * A_min
+        mdot_choked = _subsonic_mdot_bound(fs, A_min)
 
         # Seed: 10% of the loose upper bound.  Only used to floor mdot_lo.
         mdot_guess = 0.1 * mdot_choked
@@ -816,8 +845,9 @@ class Bend(Base_Bend):
                  as an optional seed and is overwritten.  Mutated in
                  place.
             P2 : float, target outlet pressure [Pa].
-            mu : float or None, viscosity [Pa*s].  If None (default),
-                 CoolProp / LGE is used at each K evaluation.
+
+        Viscosity for the Reynolds number is read once at the inlet state
+        (CoolProp, falling back to Lee-Gonzalez-Eakin).
 
         Returns:
             None.  fs is mutated in place.
@@ -841,10 +871,9 @@ class Bend(Base_Bend):
         rho_in = fs.rho
         mu     = _viscosity_or_LGE(fs.AS, T1, rho_in)
 
-        # Cheap ideal-gas choke bound -- the expensive real-gas
-        # choked_mass_flux is deferred to the bracket-failure branch
-        # below (only fires on actual choke).
-        mdot_choked = _ideal_gas_G_max(fs.AS) * A
+        # Loose upper bound on the subsonic mass flow (sonic inlet); the
+        # friction-limited choke is lower and the helper's retreat finds it.
+        mdot_choked = _subsonic_mdot_bound(fs, A)
 
         # Seed mdot for the first Re/K evaluation.
         if fs.mdot > 0.0:
@@ -882,13 +911,31 @@ class Bend(Base_Bend):
                     forward_at_mdot=forward_at_mdot,
                     mdot_choked=mdot_choked,
                     mdot_guess=mdot_guess,
+                    mdot_hi_frac=_upper_bracket_frac(mdot_guess, mdot_choked),
                     caller_name="Bend.dmdot_dT",
                 )
             except RuntimeError as exc:
-                _safe_flowstate_update_PT(fs, P1, T1)
-                fs.A = A
-                choke = choked_mass_flux(fs=fs, A_throat=A)
-                raise ChokedFlowError(*choke) from exc
+                # Bracket failure: the bend cannot subsonically attain P2.
+                # Report the friction-limited choke (see Valve.dmdot_dT).
+                # The K frozen in forward_at_mdot belongs to this pass's
+                # mdot seed, which can be far from the choke (K falls as
+                # Re rises), so locate the choke with the full forward
+                # solve, which re-evaluates K at every trial mdot.
+                def forward_with_live_K(mdot_trial):
+                    _safe_flowstate_update_PT(fs, P1, T1)
+                    fs.A    = A
+                    fs.mdot = mdot_trial
+                    self.dP_dT(fs, mu=mu)
+
+                try:
+                    choke = _fanno_choke_mdot(
+                        forward_with_live_K, fs,
+                        mdot_seed=0.1 * mdot_choked,
+                        mdot_infeasible=mdot_choked,
+                    )
+                    raise ChokedFlowError(*choke) from exc
+                except _NoChokeBracketError:
+                    raise exc
 
             if abs(mdot_new - mdot_seed) <= _MDOT_REL_TOL * max(mdot_new, 1e-30):
                 return
@@ -1012,14 +1059,10 @@ class Valve(Base_Valve):
         A1     = fs.A
         rho_in = fs.rho
 
-        # Cheap ideal-gas choke bound -- choked_mass_flux is expensive
-        # (~1.5 s on HEOS mixtures because it grid-scans an isentrope
-        # with ~40 CoolProp PT updates) but only its scalar mdot_choked
-        # is needed for brentq's upper bracket, and the helper's
-        # retreat loop tolerates a loose overestimate.  The full real-
-        # gas payload is only needed when actually choked, so defer
-        # that call to the bracket-failure branch.
-        mdot_choked = _ideal_gas_G_max(fs.AS) * A1
+        # Loose upper bound on the subsonic mass flow (sonic inlet).  Only
+        # needed for brentq's upper bracket; the K-limited choke is lower
+        # and the helper's retreat loop finds it.
+        mdot_choked = _subsonic_mdot_bound(fs, A1)
 
         mdot_guess = A1 * math.sqrt(2.0 * (P1 - P2) * rho_in / self.K)
 
@@ -1039,18 +1082,29 @@ class Valve(Base_Valve):
                 forward_at_mdot=forward_at_mdot,
                 mdot_choked=mdot_choked,
                 mdot_guess=mdot_guess,
+                mdot_hi_frac=_upper_bracket_frac(mdot_guess, mdot_choked),
                 caller_name=f"{type(self).__name__}.dmdot_dT",
             )
         except RuntimeError as exc:
             # Bracket failure on a monotonically-decreasing residual means
             # the component cannot subsonically attain P2 at this inlet
-            # state.  Get the real-gas choke payload now (expensive but
-            # we only run this on the failure path) and surface as
-            # ChokedFlowError so the network solver can clamp mdot.
-            _safe_flowstate_update_PT(fs, P1, T1)
-            fs.A = A1
-            choke = choked_mass_flux(fs=fs, A_throat=A1)
-            raise ChokedFlowError(*choke) from exc
+            # state.  Surface it as ChokedFlowError so the network solver
+            # can clamp mdot.  The choke of a constant-area K fitting is
+            # friction-limited: the K loss drives the OUTLET sonic at an
+            # inlet Mach well below 1 (about 0.37 for K=5, 0.24 for K=20 in
+            # air), so the frictionless nozzle flux choked_mass_flux gives
+            # at the pipe area overstates it by roughly 2x.  Report the
+            # largest mdot the forward solve passes instead, as
+            # Line_Segment.dmdot_dT does.
+            try:
+                choke = _fanno_choke_mdot(
+                    forward_at_mdot, fs,
+                    mdot_seed=0.1 * mdot_choked,
+                    mdot_infeasible=mdot_choked,
+                )
+                raise ChokedFlowError(*choke) from exc
+            except _NoChokeBracketError:
+                raise exc
 
 
 class CheckValve(Base_CheckValve):
@@ -1131,7 +1185,7 @@ class Contraction_Expansion(Base_Contraction_Expansion):
     calculation.
 
     Modeled as adiabatic.  Inherits geometry storage and validation from
-    Base_Contraction_Expansion.  The dP_dT() method is not yet implemented.
+    Base_Contraction_Expansion.
 
     Constructor arguments are identical to Base_Contraction_Expansion:
         Di_US : pint Quantity or float (m if float).  Upstream inner diameter.
@@ -1232,21 +1286,15 @@ class Contraction_Expansion(Base_Contraction_Expansion):
                 f"P_in={fs.P:.4g} Pa)."
             )
 
-        if Di_US > Di_DS:
-            K_ds = fluids.fittings.contraction_sharp(Di1=Di_US, Di2=Di_DS)
-            K    = K_ds * (A_DS / A_US) ** 2
-        else:
-            K = fluids.fittings.diffuser_sharp(Di1=Di_US, Di2=Di_DS)
+        K = _sharp_area_change_K(A_US, A_DS)
 
         P1     = fs.P
         T1     = fs.T
         rho_in = fs.rho
 
-        # Choke is at the smaller area.  Cheap ideal-gas estimate now;
-        # the expensive real-gas choked_mass_flux runs only on the
-        # bracket-failure path below.
-        A_throat = min(A_US, A_DS)
-        mdot_choked = _ideal_gas_G_max(fs.AS) * A_throat
+        # Choke is at the smaller (downstream) area.  Loose upper bound on
+        # the subsonic mass flow; the helper's retreat finds the real limit.
+        mdot_choked = _subsonic_mdot_bound(fs, A_DS)
 
         mdot_guess = A_US * math.sqrt(2.0 * (P1 - P2) * rho_in / max(K, 1e-6))
 
@@ -1265,13 +1313,23 @@ class Contraction_Expansion(Base_Contraction_Expansion):
                 forward_at_mdot=forward_at_mdot,
                 mdot_choked=mdot_choked,
                 mdot_guess=mdot_guess,
+                mdot_hi_frac=_upper_bracket_frac(mdot_guess, mdot_choked),
                 caller_name="Contraction_Expansion.dmdot_dT",
             )
         except RuntimeError as exc:
-            _safe_flowstate_update_PT(fs, P1, T1)
-            fs.A = A_US
-            choke = choked_mass_flux(fs=fs, A_throat=A_throat)
-            raise ChokedFlowError(*choke) from exc
+            # Bracket failure: the contraction cannot subsonically attain
+            # P2.  Report the largest mdot the forward solve passes (the
+            # choke including the contraction's K loss, see
+            # Valve.dmdot_dT) rather than the frictionless nozzle flux.
+            try:
+                choke = _fanno_choke_mdot(
+                    forward_at_mdot, fs,
+                    mdot_seed=0.1 * mdot_choked,
+                    mdot_infeasible=mdot_choked,
+                )
+                raise ChokedFlowError(*choke) from exc
+            except _NoChokeBracketError:
+                raise exc
 
 
 # ---------------------------------------------------------------------------
@@ -1771,7 +1829,8 @@ def _metastable_gas_inside_envelope():
     model the 50 % continuation stage then stalled at residual 0.016 where
     it had converged to 1e-11 before).  The gas root is the smooth
     continuation of the gas branch -- exactly what an unhinted Peng-
-    Robinson flash returned there all along, only fast.  The solver checks
+    Robinson flash returned there up to CoolProp 7.2.0, only fast (8.0.0's
+    unhinted flash returns a two-phase state instead).  The solver checks
     the converged state against the envelope afterwards (outside this
     block), so a solution that really lies inside the dome is still
     reported.  Not thread-safe (a module-level counter); this package is
@@ -1811,6 +1870,36 @@ def _dew_bounds(AS, T):
     f = k - i
     return (P_low[i] + f * (P_low[i + 1] - P_low[i]),
             P_high[i] + f * (P_high[i + 1] - P_high[i]))
+
+
+def _single_phase_T_floor(AS, P):
+    """Lowest temperature [K] at pressure P from which every warmer state
+    is one _safe_update_PT can phase-hint (gas or supercritical), or None
+    when AS's composition has no dew table.
+
+    Scans the dew table from the cricondentherm downward for the first
+    temperature at which P falls inside the refused band around the
+    two-phase envelope (see _safe_update_PT), and returns a point a hair
+    (0.1%) above the grid temperature just warmer than it.  When P is
+    never refused the floor is the coldest tabulated temperature, so a
+    search bounded by this floor never leaves the table (below it the
+    flash would run unhinted).
+
+    Used by _T_at_P_along_isentrope to keep its entropy root-search out of
+    the dome: at low pressure the dew temperature sits far below the
+    cricondentherm, so this floor is far less restrictive than the
+    cricondentherm itself.
+    """
+    table = _DEW_TABLES.get(_phase_limits_key(AS))
+    if table is None:
+        return None
+    T0, dT, P_low, P_high = table
+    for i in range(len(P_low) - 1, -1, -1):
+        unclassifiable = P_low[i] is None
+        if unclassifiable or (P_low[i] * (1.0 - _ENVELOPE_MARGIN) <= P
+                              <= P_high[i] * (1.0 + _ENVELOPE_MARGIN)):
+            return (T0 + (i + 1) * dT) * 1.001
+    return T0
 
 
 def _phase_limits_cache_path():
@@ -1904,9 +1993,11 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
     cricondentherm can be pathologically slow: a Peng-Robinson mixture
     state near the bubble branch (e.g. 1 MPa / 150 K for a pipeline gas)
     took ~9 s per PT flash, and a network solve whose trial step parked a
-    node there hung for 10+ minutes.  Elsewhere below the cricondentherm
-    the unhinted PR flash is fast but returns a single-phase root even
-    inside the dome.  The hinted flashes give the identical root where the
+    node there hung for 10+ minutes.  (Measured on CoolProp 7.2.0.  On
+    8.0.0 that flash no longer hangs, but an unhinted HEOS flash near the
+    envelope can still take ~1 s, and an unhinted PR flash inside the dome
+    now returns a two-phase state where 7.2.0 returned a single-phase
+    root -- see improvements.md section 6.)  The hinted flashes give the identical root where the
     state is genuinely single-phase.  A state inside the envelope (or
     within _ENVELOPE_MARGIN of it) is refused outright with the same
     RuntimeError a failed flash raises -- this module is single-phase only
@@ -2060,8 +2151,9 @@ class TwoPhaseIsentropeError(RuntimeError):
 
     This program models single-phase compressible flow only; rather than let
     CoolProp emit a cryptic "stationary point" error from inside the two-phase
-    dome, the isentrope solver floors its temperature search at the
-    cricondentherm and raises this when no single-phase root exists above it.
+    dome, the isentrope solver floors its temperature search at the top of
+    the envelope at the pressure in question (_single_phase_T_floor) and
+    raises this when no single-phase root exists above it.
     Distinct from _NoChokeBracketError ("not choked here") so callers can tell
     "out of single-phase scope" apart from "subsonic everywhere".
     """
@@ -2105,16 +2197,29 @@ def _T_at_P_along_isentrope(
                         T_critical, P_critical)
         return AS.smass() - s_target
 
-    # Single-phase floor: above the cricondentherm the mixture is guaranteed
-    # single-phase at any pressure, so the entropy search must never descend
-    # below it (CoolProp's PT update fails inside the two-phase dome).  Floor
-    # a hair (0.1%) ABOVE the cricondentherm: exactly on the envelope's
-    # max-temperature point CoolProp's PT update still fails, so a strict
-    # boundary value would re-introduce the crash.  When the envelope tracer
-    # didn't yield a cricondentherm, fall back to the historical 0.1*T_hi
-    # floor so pure-fluid / air callers are unaffected.
-    T_floor = (T_cricondentherm * 1.001
-               if T_cricondentherm is not None else 0.1 * T_hi)
+    # Single-phase floor: the entropy search must never descend into the
+    # two-phase dome (_safe_update_PT refuses states there).  With a traced
+    # envelope the floor is the top of the refused band AT THIS PRESSURE
+    # (_single_phase_T_floor) -- at low pressure the dew temperature sits
+    # far below the cricondentherm, so a gas that is colder than its
+    # cricondentherm but below its dew pressure can still be expanded.
+    # (The floor used to be the cricondentherm itself, which made every
+    # choke calculation fail for such a gas.)  Without a dew table, fall
+    # back to a hair (0.1%) above the cricondentherm when that is known --
+    # exactly on the envelope's max-temperature point CoolProp's PT update
+    # still fails -- and otherwise to 0.1*T_hi floor so
+    # pure-fluid / air callers are unaffected.
+    T_floor = _single_phase_T_floor(AS, P)
+    if T_floor is None:
+        T_floor = (T_cricondentherm * 1.001
+                   if T_cricondentherm is not None else 0.1 * T_hi)
+    if T_hi <= T_floor:
+        raise TwoPhaseIsentropeError(
+            f"_T_at_P_along_isentrope: at P={P:.4g} Pa the upper temperature "
+            f"bound T={T_hi:.4g} K is not above the single-phase floor "
+            f"{T_floor:.4g} K; the expansion enters the two-phase region. "
+            f"The single-phase choke solver cannot continue."
+        )
     T_lo = max(T_lo, T_floor)
 
     f_hi = s_residual(T_hi)
@@ -2130,8 +2235,9 @@ def _T_at_P_along_isentrope(
             raise TwoPhaseIsentropeError(
                 f"_T_at_P_along_isentrope: isentropic expansion to P={P:.4g} Pa "
                 f"(s_target={s_target:.4g}) has no single-phase root above "
-                f"T_cricondentherm={T_cricondentherm:.4g} K; the expansion enters "
-                f"the two-phase region. The single-phase choke solver cannot continue."
+                f"T={T_floor:.4g} K (T_cricondentherm={T_cricondentherm:.4g} K); "
+                f"the expansion enters the two-phase region. The single-phase "
+                f"choke solver cannot continue."
             )
         raise RuntimeError(
             f"_T_at_P_along_isentrope: could not bracket isentropic T at "
@@ -2172,6 +2278,46 @@ def _ideal_gas_G_max(AS):
     T0    = AS.T()
     crit_ratio = (2.0 / (gamma + 1.0)) ** ((gamma + 1.0) / (2.0 * (gamma - 1.0)))
     return P0 * math.sqrt(gamma / (R_s * T0)) * crit_ratio
+
+
+def _subsonic_mdot_bound(fs, A_min):
+    """Loose upper bound [kg/s] on the mass flow a component can pass
+    subsonically from fs's static inlet state, where A_min is the smallest
+    flow area along the component.  For bracketing an inverse (mdot) solve;
+    always at or above the real limit, never a choke estimate itself.
+
+    Two limits apply and the smaller is returned:
+
+      * Sonic inlet: the inlet Mach number cannot exceed 1, so
+        mdot <= rho_in * a_in * fs.A.  For a constant-area component
+        (A_min == fs.A) this is the only limit, and a low-loss fitting or
+        a short pipe really does approach it.
+      * Sonic throat (A_min < fs.A): the frictionless choke at A_min.
+        _ideal_gas_G_max treats the inlet STATIC state as the stagnation
+        state, which understates the choke when the inlet velocity is not
+        small: the true stagnation P0/sqrt(T0) is up to
+        [(gamma+1)/2]^((gamma+1)/(2*(gamma-1))) ~ 1.7-1.8 times the static
+        value at Ma_in = 1.  Hence the factor of 2.
+    """
+    mdot_sonic_inlet = fs.rho * fs.AS.speed_sound() * fs.A
+    if A_min >= fs.A * (1.0 - 1e-12):
+        return mdot_sonic_inlet
+    return min(mdot_sonic_inlet, 2.0 * _ideal_gas_G_max(fs.AS) * A_min)
+
+
+def _upper_bracket_frac(mdot_incompressible, mdot_bound):
+    """First upper bracket for a K-fitting inverse solve, as a fraction of
+    mdot_bound (the mdot_hi_frac argument of _solve_mdot_for_outlet_P).
+
+    The incompressible estimate A*sqrt(2*dP*rho_in/K) is itself an upper
+    bound on the answer: at a given mdot the gas expands and accelerates
+    through the fitting, so the compressible pressure drop is at least the
+    incompressible one, and a given drop therefore needs less flow.
+    Starting the bracket at 1.5x that estimate (when it is below the usual
+    0.95 * mdot_bound) keeps the first kernel evaluations away from the
+    choke, where each one fails slowly.
+    """
+    return min(0.95, 1.5 * mdot_incompressible / mdot_bound)
 
 
 def choked_mass_flux(fs, A_throat, A_outlet=None, n_grid=40):
@@ -2436,8 +2582,19 @@ def choked_mass_flux(fs, A_throat, A_outlet=None, n_grid=40):
 def _choke_pre_screen(fs, A_throat, A_outlet, A_on_choke=None):
     """Pre-screen for choked flow at A_throat and raise ChokedFlowError if so.
 
-    Two-stage gate used by compressible_K, compressible_changing_area_K
+    Gate used by compressible_K, compressible_changing_area_K
 
+      0. No-op unless A_throat is smaller than the inlet area fs.A.  This
+         screen compares fs.mdot with the sonic mass flux on the isentrope
+         through the inlet state, whose stagnation enthalpy is built from
+         that same mdot.  The inlet state is itself a point on that
+         isentrope, so its mass flux fs.mdot/fs.A can never exceed the
+         isentrope's maximum (they are equal only at Ma_in = 1): for
+         A_throat >= fs.A the test cannot fire, and the march would be
+         ~90 flashes for nothing.  A constant-area K fitting or an
+         expansion chokes at its OUTLET, by friction, which this isentropic
+         screen does not model -- there the caller's subsonic solve simply
+         has no root (see _fanno_choke_mdot for locating that limit).
       1. Cheap ideal-gas G_max bound at A_throat -- no-op when fs.mdot is
          below ~50% of it (cannot be choked at this stagnation state).
       2. Above the bound, run the rigorous real-gas choked_mass_flux march.
@@ -2461,17 +2618,14 @@ def _choke_pre_screen(fs, A_throat, A_outlet, A_on_choke=None):
                      inlet frame (e.g. orifice / changing-area: outlet =
                      pipe area, not throat).
     """
-    if fs.mdot <= 0.5 * _ideal_gas_G_max(fs.AS) * A_throat:
+    # A throat no smaller than the inlet cannot choke isentropically (see
+    # the docstring).  This also covers the subsonic recovery from a sonic
+    # throat (compressible_dA), where fs.mdot equals mdot_choked and the
+    # march would oscillate or spuriously raise.
+    if A_throat >= fs.A * (1.0 - 1e-12):
         return
 
-    # Sonic-inlet expansion shortcut: when fs is already at (or numerically
-    # past) Ma=1 at the inlet area and the requested throat is no smaller
-    # than the inlet, the caller is asking for a subsonic recovery from a
-    # choked-throat starting state.  The rigorous march below would either
-    # oscillate or spuriously raise (fs.mdot is essentially equal to
-    # mdot_choked at this state); skip it and let the caller's subsonic
-    # solve proceed.
-    if fs.Ma >= 1.0 - _MA_SONIC_TOL and A_throat >= fs.A * (1.0 - 1e-12):
+    if fs.mdot <= 0.5 * _ideal_gas_G_max(fs.AS) * A_throat:
         return
 
     P_in = fs.AS.p()
@@ -2659,6 +2813,44 @@ def compressible_changing_area(fs, A_out):
     T_out = T_total * _t_ratio(Ma_out)
 
     return (P_out, T_out)
+
+
+def _subsonic_twin_PT(P_sup, T_sup, Ma_sup, gamma):
+    """(P, T) of the subsonic state that shares an isentrope, a stagnation
+    state, and a mass flux with the supersonic state (P_sup, T_sup, Ma_sup).
+
+    Ideal-gas relations with constant gamma -- good enough for an initial
+    guess.  Both states have the same A/A*, so the subsonic Mach number is
+    the other root of the isentropic area-Mach relation (see
+    compressible_changing_area for the formulas):
+
+        A/A* = (1/M) * {[2/(gamma+1)] * [1 + (gamma-1)/2 * M^2]}
+                       ^ [(gamma+1) / (2*(gamma-1))]
+
+    and the static conditions follow from the shared total conditions:
+
+        P / P_total = [1 + (gamma-1)/2 * M^2] ^ [-gamma/(gamma-1)]
+        T / T_total = [1 + (gamma-1)/2 * M^2] ^ [-1]
+    """
+    from scipy.optimize import brentq
+
+    exponent = (gamma + 1.0) / (2.0 * (gamma - 1.0))
+
+    def stagnation_factor(M):
+        return 1.0 + (gamma - 1.0) / 2.0 * M**2
+
+    def area_ratio(M):
+        return (1.0 / M) * ((2.0 / (gamma + 1.0)) * stagnation_factor(M)) ** exponent
+
+    target = area_ratio(Ma_sup)
+    # A/A* falls monotonically from +inf to 1 as M rises from 0 to 1, and
+    # target >= 1, so the root is bracketed once the lower end is small
+    # enough.
+    Ma_lo = min(0.5, 0.5 / target)
+    Ma_sub = brentq(lambda M: area_ratio(M) - target, Ma_lo, 1.0, xtol=1e-10)
+
+    T_ratio = stagnation_factor(Ma_sup) / stagnation_factor(Ma_sub)
+    return (P_sup * T_ratio ** (gamma / (gamma - 1.0)), T_sup * T_ratio)
 
 
 def compressible_changing_area_K(fs, A_out, K=0.0, e_loss=None,
@@ -2855,6 +3047,12 @@ def compressible_changing_area_K(fs, A_out, K=0.0, e_loss=None,
         dT_K = e_loss / Cp_in
     P0 += dP_K
     T0 += dT_K
+    # A loss far beyond what the fitting can pass (mdot well past its
+    # choke) sends the linearized guess to a negative pressure, which
+    # cannot even be evaluated.  Keep the guess physical so the solve below
+    # fails with its own "no subsonic solution" message instead.
+    P0 = max(P0, 0.1 * P_in)
+    T0 = max(T0, 0.7 * T_in)
 
     # ------------------------------------------------------------------
     # Damped Newton with the analytic Jacobian.  Each iteration costs
@@ -2881,69 +3079,91 @@ def compressible_changing_area_K(fs, A_out, K=0.0, e_loss=None,
     # converge and the unbounded hybr fallback below takes over.
     T_floor = 0.7 * T_in
 
-    x_P, x_T = P0, T0
-    converged = False
-    # The first evaluation (at the guess) is outside the try: if CoolProp
-    # cannot evaluate the guess itself, the hybr fallback would fail at the
-    # same point, so let that propagate as before.
-    r_e, r_s = residuals((x_P, x_T))
-    try:
-        for _ in range(NEWTON_MAX_ITER):
-            if abs(r_e) < NEWTON_RES_TOL and abs(r_s) < NEWTON_RES_TOL:
-                converged = True
-                break
-            (jA, jB), (jC, jD) = jacobian((x_P, x_T))
-            det = jA * jD - jB * jC
-            if det == 0.0 or not math.isfinite(det):
-                break
-            dP = -(r_e * jD - r_s * jB) / det
-            dT = -(r_s * jA - r_e * jC) / det
-            if abs(dP) < NEWTON_STEP_TOL * x_P and abs(dT) < NEWTON_STEP_TOL * x_T:
-                converged = True   # fs.AS is already at (x_P, x_T)
-                break
-            # Per-coordinate trust region: keep P within a factor of ~2 and
-            # T above the floor so one bad step can't push CoolProp into an
-            # unevaluable state.
-            x_P = min(max(x_P + dP, 0.5 * x_P), 1.5 * x_P)
-            x_T = min(max(x_T + dT, T_floor), 1.5 * x_T)
-            r_e, r_s = residuals((x_P, x_T))
-    except RuntimeError:
-        converged = False   # CoolProp failed along the walk; restart below
+    def solve_from(P_start, T_start):
+        """Solve the 2x2 system from the guess (P_start, T_start): damped
+        Newton, then hybr from the same guess if Newton fails.  Leaves
+        fs.AS at the root; raises RuntimeError if neither converges."""
+        x_P, x_T = P_start, T_start
+        converged = False
+        # The first evaluation (at the guess) is outside the try: if CoolProp
+        # cannot evaluate the guess itself, the hybr fallback would fail at
+        # the same point, so let that propagate as before.
+        r_e, r_s = residuals((x_P, x_T))
+        try:
+            for _ in range(NEWTON_MAX_ITER):
+                if abs(r_e) < NEWTON_RES_TOL and abs(r_s) < NEWTON_RES_TOL:
+                    converged = True
+                    break
+                (jA, jB), (jC, jD) = jacobian((x_P, x_T))
+                det = jA * jD - jB * jC
+                if det == 0.0 or not math.isfinite(det):
+                    break
+                dP = -(r_e * jD - r_s * jB) / det
+                dT = -(r_s * jA - r_e * jC) / det
+                if abs(dP) < NEWTON_STEP_TOL * x_P and abs(dT) < NEWTON_STEP_TOL * x_T:
+                    converged = True   # fs.AS is already at (x_P, x_T)
+                    break
+                # Per-coordinate trust region: keep P within a factor of ~2
+                # and T above the floor so one bad step can't push CoolProp
+                # into an unevaluable state.
+                x_P = min(max(x_P + dP, 0.5 * x_P), 1.5 * x_P)
+                x_T = min(max(x_T + dT, T_floor), 1.5 * x_T)
+                r_e, r_s = residuals((x_P, x_T))
+        except RuntimeError:
+            converged = False   # CoolProp failed along the walk; restart below
 
-    if converged:
-        # residuals() left fs.AS at (x_P, x_T) -- no extra flash needed.
-        P_out, T_out = x_P, x_T
-    else:
-        # Fallback: scipy's hybr (trust-region) from the original guess,
+        if converged:
+            # residuals() left fs.AS at (x_P, x_T) -- no extra flash needed.
+            return
+        # Fallback: scipy's hybr (trust-region) from the same guess,
         # matching the pre-Newton implementation's robustness.
-        sol = root(residuals, [P0, T0], jac=jacobian, method="hybr")
+        sol = root(residuals, [P_start, T_start], jac=jacobian, method="hybr")
         if not sol.success:
             raise RuntimeError(
                 f"compressible_changing_area_K: root solver did not converge "
                 f"(P_in={P_in:.4g} Pa, T_in={T_in:.4g} K, K={K:.4g}, "
                 f"e_loss={e_loss:.4g} J/kg, "
-                f"A_in={A_in:.4g} m^2, A_out={A_out:.4g} m^2).  "
+                f"A_in={A_in:.4g} m^2, A_out={A_out:.4g} m^2, "
+                f"Ma_in={Ma_in:.3f}).  No subsonic outlet state satisfies "
+                f"the energy and entropy balances; at a high flow rate "
+                f"this means the loss chokes the fitting.  "
                 f"Solver message: {sol.message}"
             )
-        P_out, T_out = sol.x
-        if cache["x"] != (P_out, T_out):
-            _safe_flowstate_update_PT(fs, P_out, T_out)
+        if cache["x"] != tuple(sol.x):
+            _safe_flowstate_update_PT(fs, sol.x[0], sol.x[1])
+
+    def outlet_mach():
+        """Mach number at A_out for the state fs.AS currently holds
+        (0.0 if the speed of sound cannot be evaluated)."""
+        try:
+            a_out = AS.speed_sound()
+        except (ValueError, RuntimeError):
+            return 0.0
+        if not a_out > 0.0:
+            return 0.0
+        return mdot / (AS.rhomass() * A_out) / a_out
+
+    solve_from(P0, T0)
+
+    # The two balance equations have a subsonic and a supersonic root for
+    # the same mass flux, stagnation enthalpy, and entropy rise.  Only the
+    # subsonic one is physical here, but for a large loss (a K ~ 20 fitting
+    # dropping more than about half the inlet pressure) the linearized
+    # guess over-shoots the pressure drop far enough that the solver lands
+    # on the supersonic root while the subsonic one still exists.  The two
+    # roots sit (nearly) on one isentrope at one mass flux, so they share an
+    # A/A*: restart from the ideal-gas subsonic twin of the supersonic root.
+    Ma_out = outlet_mach()
+    if Ma_out > 1.0 + _MA_SONIC_TOL:
+        solve_from(*_subsonic_twin_PT(AS.p(), AS.T(), Ma_out,
+                                      AS.cpmass() / AS.cvmass()))
+        Ma_out = outlet_mach()
     fs.A = A_out
 
-    # The subsonic initial guess from compressible_changing_area keeps hybr on
-    # the subsonic branch in normal use, but for unusual K / e_loss combinations
-    # the solver can in principle settle on the supersonic root.  Reject that
-    # here -- only the subsonic recovery is physically meaningful for our use.
-    rho_out = AS.rhomass()
-    v_out   = mdot / (rho_out * A_out)
-    try:
-        a_out = AS.speed_sound()
-    except (ValueError, RuntimeError):
-        a_out = 0.0
-    if a_out > 0.0 and v_out / a_out > 1.0 + _MA_SONIC_TOL:
+    if Ma_out > 1.0 + _MA_SONIC_TOL:
         raise RuntimeError(
             f"compressible_changing_area_K: Newton converged to a supersonic "
-            f"outlet (Ma_out={v_out / a_out:.4f}); the subsonic root was not "
+            f"outlet (Ma_out={Ma_out:.4f}); the subsonic root was not "
             f"found.  (P_in={P_in:.4g} Pa, T_in={T_in:.4g} K, "
             f"A_in={A_in:.4g} m^2, A_out={A_out:.4g} m^2, K={K:.4g})."
         )
@@ -3036,11 +3256,9 @@ def compressible_K(fs, K, dPmax=0.05, A_throat=None, skip_choke_check=False):
     # mdot_choked can pass skip_choke_check=True to bypass the ~150 ms
     # choked_mass_flux call here (and propagate the skip to the slow-path
     # fallback below).  Used by Bend.dmdot_dT's forward closure.
-    throat_screened = False
     if (not skip_choke_check
             and A_throat is not None and 0.0 < A_throat < flow_area):
         _choke_pre_screen(fs, A_throat, flow_area)
-        throat_screened = True
 
     # Partial derivatives at inlet conditions
     drhodP_H = AS.first_partial_deriv(CP.iDmass, CP.iP,     CP.iHmass)  # (drho/dP)_H
@@ -3053,20 +3271,14 @@ def compressible_K(fs, K, dPmax=0.05, A_throat=None, skip_choke_check=False):
     dP          = (-K * v_in**2 * rho_in / 2.0) / denominator
 
     #Check if calculated dP is greater than maximum or if near choked conditions (denominator < 0.5) If it is, switch to a more rigorous method.
-    # The fallback path (compressible_changing_area_K) runs its own choke
-    # pre-screen, so we do NOT run one here -- otherwise the computationally intensive isentropic choke finding function
-    # would execute twice for the same inlet state.
+    # No body-area choke pre-screen on either branch: an isentropic screen
+    # at a throat equal to the inlet area can never fire (see
+    # _choke_pre_screen).
     if (abs(dP) / P_in > dPmax) or (denominator < 0.5):
         compressible_changing_area_K(fs, A_out=flow_area, K=K,
                                      skip_choke_check=skip_choke_check)
 
     else: #small dP, not near choked
-
-        # Body-area choke pre-screen (fast-path only).  Skip if the
-        # hoisted A_throat screen above already covered a smaller area --
-        # that's strictly more restrictive than this one.
-        if not throat_screened and not skip_choke_check:
-            _choke_pre_screen(fs, flow_area, flow_area)
 
         P_out  = P_in + dP
 
@@ -3510,7 +3722,7 @@ def compressible_pipe_segment(
         # Since this case is isothermal, dT/dL = 0 so we can eliminate the first term.
         # drho/dL = (∂ρ/∂P)_T * dP/dL
         #Substitute this back in to our energy/entropy balance equation and solve for dP/dL
-        # dP/dL = (rho * f * v^2 / (2 * D_h) - rho * g * dz/dL) / (1 - v^2 * (∂ρ/∂P)_T)
+        # dP/dL = (-rho * f * v^2 / (2 * D_h) - rho * g * dz/dL) / (1 - v^2 * (∂ρ/∂P)_T)
         # We can now Euler method a dP/dL step.
         # (drhodP_T was already evaluated at the inlet for the choke gate.)
         dP = (-rho_in * f_darcy*v_in**2*dL/(2*D_h) - rho_in * grav_constant * dz)/(1- v_in**2 * drhodP_T)
@@ -3646,6 +3858,11 @@ def _fanno_choke_mdot(forward_at_mdot, fs, mdot_seed, mdot_infeasible):
     isothermal segments the feasibility boundary this helper bisects sits
     at the (earlier) isothermal choke, as it physically should.
 
+    The same bisection serves the constant-area K fittings (Valve, Bend)
+    and Contraction_Expansion: their loss also drives the outlet sonic
+    before the frictionless nozzle flux is reached, and past that point
+    compressible_changing_area_K has no subsonic root and raises.
+
     Args:
         forward_at_mdot : callable(mdot) -> None.  Restores fs to the segment
                           inlet, sets fs.mdot, and runs the forward physics;
@@ -3690,6 +3907,15 @@ def _fanno_choke_mdot(forward_at_mdot, fs, mdot_seed, mdot_infeasible):
         raise _NoChokeBracketError(
             "_fanno_choke_mdot: could not establish a feasible mass flow; "
             "the segment fails to integrate even near zero flow."
+        )
+
+    # The bisection below is only meaningful if the upper bound really is
+    # infeasible.  If the forward solve passes there, the bound is too low
+    # to be a choke -- say so rather than report the bound as one.
+    if feasible(mdot_infeasible):
+        raise _NoChokeBracketError(
+            "_fanno_choke_mdot: the forward solve passes at the supposed "
+            "infeasible upper bound, so no choke lies below it."
         )
 
     # Bisect [mdot_lo (feasible), mdot_hi (infeasible)] on feasibility.  The
@@ -4147,13 +4373,23 @@ def adiabatic_expansion_solver(fs, P2, T_ITER_MAX = 8, H_ABS_TOL = 1.0, H_REL_TO
     T_out = fs.T
     for _ in range(T_ITER_MAX):
         _safe_flowstate_update_PT(fs, P2, T_out)
-        v_out  = fs.v
-        h_calc = fs.AS.hmass() + 0.5 * v_out ** 2
-        err    = h_calc - h_stagnation
+        rho_out = fs.rho
+        v_out   = fs.v
+        h_calc  = fs.AS.hmass() + 0.5 * v_out ** 2
+        err     = h_calc - h_stagnation
         if abs(err) <= max(H_ABS_TOL, H_REL_TOL * abs(h_stagnation)):
             return
-        cp = fs.AS.cpmass()
-        if cp <= 0.0:
+        # d(h + v^2/2)/dT at constant P, with v = mdot/(rho*A):
+        #   Cp - (v^2/rho)*(drho/dT)_P
+        # The kinetic term matters near Ma = 1 (it adds ~(gamma-1)*Ma^2,
+        # about 30-40%, to Cp); leaving it out makes every step overshoot.
+        drhodT_P = fs.AS.first_partial_deriv(CP.iDmass, CP.iT, CP.iP)
+        dh_dT    = fs.AS.cpmass() - v_out ** 2 / rho_out * drhodT_P
+        if dh_dT <= 0.0:
             break
-        T_out -= err / cp
-    #NOTE if not converged, should we warn?
+        T_out -= err / dh_dT
+    raise RuntimeError(
+        f"adiabatic_expansion_solver: stagnation-enthalpy balance did not "
+        f"converge in {T_ITER_MAX} iterations at P2={P2:.4g} Pa "
+        f"(last T={T_out:.4g} K, residual={err:.3g} J/kg)."
+    )
