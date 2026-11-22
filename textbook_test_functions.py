@@ -108,6 +108,53 @@ def test_deNevers8_10():
             Q_scfd = Q_scfd * (P_2 / P_target)
     print('Textbook solution: mass flow rate = 0.317 lbm/s, outlet velocity = 675.5 ft/s, outlet temperature = 622 deg R, Mach #=0.553')
 
+def test_deNevers6_42():
+    #Problem 6.42 on page 233 in "Fluid Mechanics for Chemical Engineers, 3rd Ed" by Noel de Nevers. 
+    #Water flowing 1500 gal/min in a 50 ft long horizontal 10" pipe containing two standard (short radius) 90 degree elbows and a swing-type check valve.
+    #Estimate the pressure drop using the K-based or equivalent length based methods (this test will only use the fluids library K-based method).
+    #Assumptions (not given in the problem statement): water at ~68 F (rho = 62.3 lb/ft^3, mu = 1.0 cP), 10" Sch 40 commercial
+    #steel pipe (ID = 10.02 in, roughness = 0.00015 ft). Elbows use the repo's Bend class with r/D = 1 (short radius, Rennels
+    #correlation); the swing check uses Crane's conventional swing check (K = 100 f_T, angled=True), as in test_deNevers6_11.
+    #Expected deviation: pipe friction matches the textbook, but the fitting losses are ~40% lower. The textbook uses
+    #size-independent K values (elbow 0.74, swing check 2.0), which are roughly what Crane's f_T scaling gives for a 1" fitting
+    #(30 f_T = 0.68, 100 f_T = 2.25). Crane, Hooper 2-K and Darby 3-K all reduce K with size; at 10" (f_T = 0.0134) they give
+    #elbow K ~ 0.40-0.44 (threaded/standard) and swing check K ~ 1.34-1.65. The textbook's L/D values (32, 110) imply
+    #inconsistent friction factors (0.74/32 = 0.023 vs 2.0/110 = 0.018), which is why its K and L/D answers differ by 20%;
+    #the L/D answer is lower because it applies the actual 10" pipe f (~0.015). The Bend class (Rennels) models a smooth
+    #r/D = 1 bend (K = 0.28, same as a flanged/welded elbow in Hooper/Darby); method='Crane standard' (30 f_T = 0.40) would
+    #better match a cast/threaded "standard elbow" and add ~0.06 psi.
+    from incompressible import Incompressible_Fluid, Line_Segment, Bend, CheckValve
+    from fluids.fittings import K_swing_check_valve_Crane
+
+    water = Incompressible_Fluid(density=ureg.Quantity(62.3, "lb/ft^3"), viscosity=ureg.Quantity(1.0, "cP"))
+    ID = ureg.Quantity(10.02, "inch")
+    D_si = ID.to("m").magnitude
+    roughness = ureg.Quantity(0.00015, "ft")
+    flow_rate = ureg.Quantity(1500, "gal/min")
+
+    K_check = K_swing_check_valve_Crane(D=D_si, angled=True)
+
+    elbows = [Bend(ID, 90, 1.0, name=f'90 deg std elbow {i+1}', roughness=roughness) for i in range(2)]
+    components = [Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(50, "ft"),
+                               elevation_change=0.0, name='50 ft 10" pipe'),
+                  *elbows,
+                  CheckValve(ID, K=K_check, name='swing check valve')]
+
+    Q = flow_rate.to("m^3/s").magnitude
+    v = Q / (math.pi * D_si**2 / 4)
+    Re = water.density_si * v * D_si / water.viscosity_si
+    K_elbow = -elbows[0].dP(water, flow_rate) / (0.5 * water.density_si * v**2)
+    print(f'  v = {ureg.Quantity(v, "m/s").to("ft/s"):.2f~P}, Re = {Re:.4g}')
+    print(f'  K elbow (Bend class) = {K_elbow:.3f}, K swing check = {K_check:.3f}')
+    dP = _chain_dP(components, water, flow_rate)
+    print(f'  Total dP = {ureg.Quantity(-dP, "Pa").to("psi"):.3f~P}')
+    print('Textbook solution: dP = 0.910 psi (L/D method: elbow L/D = 32, swing check L/D = 110), '
+          '1.103 psi (K method: elbow K = 0.74, swing check K = 2.0)')
+    print('Pipe friction agrees with the textbook; the difference is in the fittings. The textbook K values are size-independent and')
+    print('match roughly a 1" fitting, while the fluids library (Crane f_T scaling) gives lower K for a 10" pipe (elbow 0.28 smooth bend /')
+    print('0.40 Crane standard, swing check 1.34). The textbook L/D answer is lower than its K answer because it uses the actual 10" pipe f.')
+
+
 def test_ZuckerBiblarz5_7():
     from compressible_flow import (
         Line_Segment, Bend, Contraction_Expansion, _build_phase_limits,
@@ -1440,6 +1487,10 @@ if __name__ == "__main__":
     print('--------------------------------------------------------')
     print('de Nevers example 6.4 (incompressible fluid friction with pipe):')
     test_deNevers6_4()
+
+    print('--------------------------------------------------------')
+    print('de Nevers problem 6.42 (incompressible water through pipe, elbows and swing check):')
+    test_deNevers6_42()
 
     incompressible_crane_tests = [
         ('4-6',  'reduced port ball valve, tank discharge', test_Crane_4_6),
