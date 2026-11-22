@@ -1564,6 +1564,44 @@ re-derived and match the code. The following did not.
     (they predate the `FlowState` refactor); the function names are
     still right.
 
+---
+
+## 8. Generic K-correlation `Fitting` (2026-11-22)
+
+What changed:
+- Added `Base_Fitting` / `incompressible.Fitting` / `compressible_flow.Fitting`, backed by the [fitting_correlations.py](fitting_correlations.py) registry.
+- The registry covers Crane valves, bends, sharp and conical area changes, Crane tee legs, Hooper 2-K and Darby 3-K.
+- Tees are modelled as two leg fittings beside a lossless junction. Each leg carries an assumed `branch_fraction`.
+- The existing Bend, Valve, CheckValve, Contraction_Expansion and Orifice classes and their save-file kinds are unchanged.
+- This first pass is headless only.
+
+Follow-ups:
+
+34. **[polish] GUI support.**
+    - The canvas cannot place a `Fitting` yet.
+    - The hand-built Crane valve and check-valve editor pages in [gui/widgets/fitting_editors.py](gui/widgets/fitting_editors.py) store only the resulting scalar K, so the correlation and its inputs are lost on save.
+    - Generating the editor form from the registry would fix both: `correlation_arguments()` gives the accepted and required params, and `KCorrelation.lengths` says which ones need a unit dropdown.
+
+35. **[gap] Tee split consistency check.**
+    - A leg's K uses the user-assumed `branch_fraction`, and nothing compares it with the solved split.
+    - Cheap step: a post-solve warning when the solved `mdot` ratio of the two leg edges differs from the assumed fraction. This needs the two legs to be paired, for example through a shared tee id.
+    - Fuller fix: an outer successive-substitution loop that updates the fraction and re-solves. Either option leaves the Newton residual untouched.
+
+36. **[gap] Negative K is clamped to zero.**
+    - Crane tee legs can give K < 0, a small momentum-transfer pressure gain.
+    - `compressible_K`, `compressible_changing_area_K` and `compressible_dA` reject K < 0, so `Fitting.K_inlet()` clamps to 0 in both regimes.
+    - Supporting negative K would mean revisiting the entropy-generation term in `compressible_changing_area_K` (e_loss < 0 lowers entropy), so the clamp is the deliberate choice for now. The warning reports the ignored gain in Pa.
+    - Measured bounds on K_raw in combined-stream heads, over β ∈ [0.3, 1], angles of 30–90° and all splits:
+      - diverging run: down to −0.07;
+      - diverging branch: never negative;
+      - converging branch: down to −0.92;
+      - converging run: down to −17.6 (β = 0.3, branch share 0.98).
+    - The converging-run case is a real jet-pump effect that the clamp discards entirely. It is the argument for proper negative-K support.
+
+37. **[polish] Entrance / exit and other correlations.**
+    - `entrance_*`, `exit_normal`, `contraction_round`, `diffuser_curved`, `helix` and `spiral` are not registered yet. Each is one `register_correlation` entry.
+    - Entrances need a `reverse="exit_normal"` counterpart, plus a convention for the pipe diameter, because those functions take no diameter.
+
 ## Cross-cutting themes
 
 - **Linearizations at inlet conditions are pervasive** (compressible_K,

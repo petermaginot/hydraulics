@@ -179,9 +179,11 @@ def _parse_node_init(value, unit, idx_of, label):
 def _edge_resistance(edge, mdot_abs, mu):
     """Ideal-gas isothermal flow resistance of one edge [1/m^4]:
     sum f*dL/(D*A^2) over its Line_Segment profile slices plus sum K/A^2
-    over fittings with a fixed K (Valve, CheckValve).  Bends, orifices and
-    area changes have no fixed K and contribute 0.  See
-    _linear_theory_guess for how it is used."""
+    over fittings with a fixed K: Valve, CheckValve, and Re-independent
+    generic Fittings (Crane valves, tee legs at their fixed
+    branch_fraction).  Bends, Re-dependent Fittings, orifices and area
+    changes have no fixed K and contribute 0.  See _linear_theory_guess
+    for how it is used."""
     from compressible_flow import _profile_friction_terms
 
     resist = 0.0
@@ -193,6 +195,11 @@ def _edge_resistance(edge, mdot_abs, mu):
         elif getattr(c, "K", None):
             A_in = c.inlet_area_si
             resist += c.K / (A_in * A_in)
+        elif hasattr(c, "K_inlet") and not c.uses_Re:
+            A_in = c.inlet_area_si
+            # warn=False: keep the once-per-instance negative-K warning for
+            # the real walk, where it can report the ignored gain in Pa.
+            resist += c.K_inlet(warn=False) / (A_in * A_in)
     return resist
 
 
@@ -430,7 +437,7 @@ class Compressible_Network(Network):
         compressible_flow.* component subclasses on load."""
         from compressible_flow import (
             Line_Segment, Bend, Valve, CheckValve, Contraction_Expansion,
-            Orifice,
+            Orifice, Fitting,
         )
         return {
             "line_segment":          Line_Segment,
@@ -439,6 +446,7 @@ class Compressible_Network(Network):
             "check_valve":           CheckValve,
             "contraction_expansion": Contraction_Expansion,
             "orifice":               Orifice,
+            "fitting":               Fitting,
         }
 
     def _add_node_from_dict(self, node_payload):
@@ -3075,7 +3083,163 @@ def _test_inverse_orifice_below_cricondentherm():
     assert rel_err < 1e-4
 
 
+def _test_generic_fitting():
+    """Generic Fitting (fitting_correlations registry), compressible.
+
+    1. Equivalence: Fitting reproduces compressible Valve and
+       Contraction_Expansion outlet (P, T) exactly, forward and through
+       _reversed_component (same kernel, compressible_changing_area_K).
+       Bend uses compressible_K's linearized fast path, so it agrees to
+       ~1e-4 of the dP rather than exactly.
+    2. Inverse: dmdot_dT(P_out(dP_dT)) recovers mdot (Re-dependent and
+       Re-independent correlations).
+    3. Diverging gas tee as two leg fittings beside a lossless junction,
+       outlet flows fixed so the solved split equals the assumed one.
+       Each leg's reported outlet state equals a direct dP_dT walk from
+       the solved junction state.
+    4. save()/load() round trip reproduces the solve.
+    """
+    import os
+    import tempfile
+    import fluids.fittings as ff
+    import composition
+    from compressible_flow import (
+        Bend, Contraction_Expansion, Fitting, Line_Segment, Valve,
+        _viscosity_or_LGE,
+    )
+
+    AS = composition.define_composition(
+        y_Methane=0.9, y_Ethane=0.05, y_Propane=0.02,
+        y_n_Butane=0.01, y_CarbonDioxide=0.02, eos="PR",
+    )
+    limits = _build_phase_limits(AS)
+    T_cric, P_bar, T_c, P_c = limits
+    P_in = ureg.Quantity(500.0, "psi").to("Pa").magnitude
+    T_in = 300.0
+
+    def inlet_fs(A, mdot):
+        _safe_update_PT(AS, P_in, T_in, *limits)
+        return FlowState(AS, mdot, A=A, z=0.0,
+                         T_cricondentherm=T_cric, P_cricondenbar=P_bar,
+                         T_critical=T_c, P_critical=P_c)
+
+    def walk(comp, mdot=2.0):
+        fs = inlet_fs(comp.inlet_area_si, mdot)
+        comp.dP_dT(fs)
+        return fs.P, fs.T
+
+    # --- 1. equivalence --------------------------------------------------------
+    D1, D2 = 0.0650, 0.0779
+    pairs = [
+        (Fitting("K_gate_valve_Crane", {"D1": D1, "D2": D2, "angle": 20}),
+         Valve(Di=D2, K=ff.K_gate_valve_Crane(D1=D1, D2=D2, angle=20)), 1e-12),
+        (Fitting("contraction_sharp", {"Di1": D2, "Di2": D1}),
+         Contraction_Expansion(Di_US=D2, Di_DS=D1), 1e-12),
+        (Fitting("diffuser_sharp", {"Di1": D1, "Di2": D2}),
+         Contraction_Expansion(Di_US=D1, Di_DS=D2), 1e-12),
+        (Fitting("bend_rounded", {"Di": D2, "angle": 90, "bend_diameters": 1.5,
+                                  "roughness": 4.5e-5}),
+         Bend(Di=D2, ang_deg=90, bend_dias=1.5, roughness=4.5e-5), 1e-3),
+    ]
+    for fit, ref, tol in pairs:
+        for label, a, b in (
+            ("fwd", fit, ref),
+            ("rev", _reversed_component(fit), _reversed_component(ref)),
+        ):
+            (Pa, Ta), (Pb, Tb) = walk(a), walk(b)
+            rel = abs(Pa - Pb) / abs(Pb - P_in)
+            print(f"[c-fitting-equiv]  {fit.correlation:20s} {label}: "
+                  f"dP {Pa - P_in:+9.2f} vs {Pb - P_in:+9.2f} Pa "
+                  f"(rel {rel:.1e}, dT {Ta - Tb:+.1e} K)")
+            assert rel < tol and abs(Ta - Tb) < 1e-3
+
+    # --- 2. inverse round trip ---------------------------------------------------
+    for fit in (pairs[0][0], pairs[1][0], pairs[3][0]):
+        P_out, _ = walk(fit, mdot=2.0)
+        fs = inlet_fs(fit.inlet_area_si, 0.0)
+        fit.dmdot_dT(fs, P_out)
+        rel = abs(fs.mdot - 2.0) / 2.0
+        print(f"[c-fitting-dmdot]  {fit.correlation:20s} rel err {rel:.1e}")
+        assert rel < 1e-5
+
+    # --- 2b. Hooper2K: inch units, and zero flow ------------------------------
+    # K the Fitting applied must be the direct fluids value at the inlet Re
+    # with Di converted to inches.
+    ell = "Elbow, 90°, Standard (R/D = 1), Screwed"
+    hk = Fitting("Hooper2K", {"Di": D2, "name": ell})
+    fs = inlet_fs(hk.inlet_area_si, 2.0)
+    mu = _viscosity_or_LGE(fs.AS, fs.T, fs.rho)
+    hk.dP_dT(fs, mu=mu)
+    K_direct = ff.Hooper2K(Di=D2 / 0.0254, Re=hk.reynolds(2.0, mu), name=ell)
+    print(f"[c-fitting-2K]  Hooper2K K_raw={hk.K_raw_last:.6f}, "
+          f"direct {K_direct:.6f}")
+    assert abs(hk.K_raw_last - K_direct) < 1e-12
+
+    # mdot = 0: the K1/Re term must not divide by zero and the state must
+    # not change (walk_edge does not catch ZeroDivisionError).
+    fs0 = inlet_fs(hk.inlet_area_si, 0.0)
+    hk.dP_dT(fs0)
+    print(f"[c-fitting-2K]  zero-flow dP_dT: dP = {fs0.P - P_in:.3g} Pa")
+    assert fs0.P == P_in and fs0.T == T_in
+
+    # --- 3. diverging tee --------------------------------------------------------
+    D_run, D_br = ureg.Quantity(4.026, "inch"), ureg.Quantity(3.068, "inch")
+    m_run, m_br = 1.0, 1.5
+    f_branch = m_br / (m_run + m_br)              # 0.6: both leg K > 0
+    tee_run = Fitting("K_run_diverging_Crane",
+                      {"D_run": D_run, "D_branch": D_br},
+                      branch_fraction=f_branch, name="tee-run")
+    tee_br  = Fitting("K_branch_diverging_Crane",
+                      {"D_run": D_run, "D_branch": D_br},
+                      branch_fraction=f_branch, name="tee-branch")
+
+    def pipe(D, L_ft, name):
+        return Line_Segment(roughness=ureg.Quantity(0.00015, "ft"), id_val=D,
+                            length=ureg.Quantity(L_ft, "ft"),
+                            elevation_change=ureg.Quantity(0.0, "ft"),
+                            name=name)
+
+    net = Compressible_Network()
+    net.add_node("IN",    P=P_in, T=T_in)
+    net.add_node("J",     diameter=D_run)
+    net.add_node("OUT_R", Q_ext=-m_run)
+    net.add_node("OUT_B", Q_ext=-m_br)
+    net.add_edge("header", "IN", "J",    [pipe(D_run, 500.0, "hdr")])
+    net.add_edge("run",    "J", "OUT_R", [tee_run, pipe(D_run, 1000.0, "p-run")])
+    net.add_edge("branch", "J", "OUT_B", [tee_br,  pipe(D_br,  1000.0, "p-br")])
+    _safe_update_PT(AS, P_in, T_in, *limits)
+    res = net.solve(AS)
+    assert res["converged"]
+
+    P_J, T_J = res["P_Pa"]["J"], res["T_K"]["J"]
+    A_run = math.pi * D_run.to("m").magnitude ** 2 / 4.0
+    for comp, edge, mdot in ((tee_run, "run", m_run), (tee_br, "branch", m_br)):
+        _safe_update_PT(AS, P_J, T_J, *limits)
+        fs = FlowState(AS, mdot, A=A_run, z=0.0,
+                       T_cricondentherm=T_cric, P_cricondenbar=P_bar,
+                       T_critical=T_c, P_critical=P_c)
+        comp.dP_dT(fs)
+        P_net, T_net = res["component_outlet_PT"][edge][0]
+        print(f"[c-fitting-tee]  {comp.name:10s} K_raw={comp.K_raw_last:+.4f}  "
+              f"dP {P_net - P_J:+9.2f} Pa (direct {fs.P - P_J:+9.2f}), "
+              f"dT {T_net - T_J:+.3f} K")
+        assert abs(P_net - fs.P) < 1e-3 and abs(T_net - fs.T) < 1e-6
+
+    # --- 4. persistence ----------------------------------------------------------
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "gas_tee.hydnet.json")
+        net.save(path)
+        net2 = Compressible_Network.load(path)
+    _safe_update_PT(AS, P_in, T_in, *limits)
+    res2 = net2.solve(AS)
+    errP = abs(res2["P_Pa"]["J"] - P_J)
+    print(f"[c-fitting-tee]  save/load round trip: junction P err {errP:.1e} Pa")
+    assert errP < 1e-3
+
+
 if __name__ == "__main__":
+    _test_generic_fitting()
+    print()
     _test_single_segment_forward()
     print()
     _test_parallel_two_branches()

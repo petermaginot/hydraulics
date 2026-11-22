@@ -1376,6 +1376,46 @@ def test_Crane_4_22():
 
     
 
+def test_Crane_7_36():
+    #Crane TP-410 (2009) example 7-36, as quoted in the fluids library documentation for
+    #K_run_diverging_Crane / K_branch_diverging_Crane (https://fluids.readthedocs.io/fluids.fittings.html):
+    #a DN150 schedule 80 wye (Di = 0.146 m) has 1515 L/min of water exiting the straight leg and 950 L/min
+    #exiting through a 45 deg branch.  Textbook loss coefficients (referenced to the combined inlet stream):
+    #branch K = 0.4640, run K = -0.06809.
+    #Exercises the generic Fitting: each leg is a separate component that only sees its own flow, so the
+    #split is supplied as branch_fraction and K is re-referenced from the combined stream to the leg's own
+    #inlet velocity head.  The negative run K is clamped to zero (pressure gain ignored).
+    import warnings
+    from incompressible import Incompressible_Fluid, Fitting
+
+    water = Incompressible_Fluid(density=ureg.Quantity(998.0, "kg/m^3"), viscosity=ureg.Quantity(1.0, "cP"))
+    Di = ureg.Quantity(0.146, "m")
+    Q_run = ureg.Quantity(1515.0, "L/min")
+    Q_br = ureg.Quantity(950.0, "L/min")
+    f_br = (Q_br / (Q_run + Q_br)).to("").magnitude
+    geom = {"D_run": Di, "D_branch": Di, "angle": 45}
+
+    run = Fitting("K_run_diverging_Crane", geom, branch_fraction=f_br, name="run leg")
+    branch = Fitting("K_branch_diverging_Crane", geom, branch_fraction=f_br, name="branch leg")
+
+    A = math.pi * Di.to("m").magnitude ** 2 / 4.0
+    v_comb = (Q_run + Q_br).to("m^3/s").magnitude / A
+    rho = water.density_si
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dP_run = run.dP(water, Q_run)
+    dP_br = branch.dP(water, Q_br)
+    dP_br_hand = -branch.K_raw_last * 0.5 * rho * v_comb ** 2
+
+    print(f'  branch fraction = {f_br:.4f}, combined-stream velocity = {v_comb:.3f} m/s')
+    print(f'  K branch = {branch.K_raw_last:.4f} (textbook 0.4640)')
+    print(f'  K run    = {run.K_raw_last:.5f} (textbook -0.06809)')
+    print(f'  branch leg dP = {dP_br:.2f} Pa (K_branch * rho * v_comb^2 / 2 = {dP_br_hand:.2f} Pa)')
+    print(f'  run leg dP    = {dP_run:.2f} Pa (negative K clamped to 0; warned: {len(caught) == 1})')
+    assert abs(branch.K_raw_last - 0.4640) < 5e-4 and abs(run.K_raw_last + 0.06809) < 5e-5
+    assert abs(dP_br - dP_br_hand) < 1e-9 * abs(dP_br_hand) and dP_run == 0.0
+    print('Textbook solution: K branch = 0.4640, K run = -0.06809')
+
 if __name__ == "__main__":
 
     print('Zucker & Biblarz unnumbered example in section 5.7 (isentropic converging nozzle):')
@@ -1413,6 +1453,7 @@ if __name__ == "__main__":
         ('4-15', 'pump head and horsepower',                test_Crane_4_15),
         ('4-17', 'crude oil pipeline pump sizing',          test_Crane_4_17),
         ('4-25', 'rectangular concrete aqueduct',           test_Crane_4_25),
+        ('7-36', 'diverging wye, generic tee Fitting',      test_Crane_7_36),
     ]
     for number, description, test_fn in incompressible_crane_tests:
         print('--------------------------------------------------------')

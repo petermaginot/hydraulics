@@ -203,6 +203,10 @@ def _reversed_component(component):
 
     Dispatch is by duck typing so this module does not depend on importing
     every component class:
+        -- a `.reversed_shadow()` method => the component builds its own
+           reversed counterpart (generic Fitting: a contraction correlation
+           becomes the matching diffuser, a diverging tee leg a converging
+           one).  New asymmetric components can opt in the same way.
         -- a `.profile` attribute => Line_Segment-like.  The profile list is
            rebuilt with distance flipped and other per-point entries (elev,
            hydraulic diameter, flow area) reversed in order.
@@ -218,6 +222,9 @@ def _reversed_component(component):
     Uses copy.copy (shallow) so the reversed shadow shares everything other
     than the rebuilt geometry with the original.
     """
+    if hasattr(component, "reversed_shadow"):
+        return component.reversed_shadow()
+
     if hasattr(component, "profile") and component.profile:
         rev = copy.copy(component)
         total_L = component.profile[-1][0]
@@ -995,7 +1002,7 @@ class Network:
         """
         from incompressible import (
             Line_Segment, Bend, Valve, CheckValve, Contraction_Expansion,
-            Orifice,
+            Orifice, Fitting,
         )
         return {
             "line_segment":          Line_Segment,
@@ -1004,6 +1011,7 @@ class Network:
             "check_valve":           CheckValve,
             "contraction_expansion": Contraction_Expansion,
             "orifice":               Orifice,
+            "fitting":               Fitting,
         }
 
     def _node_to_dict(self, node):
@@ -2216,6 +2224,182 @@ def _test_three_modes():
     print("[three-modes] All three modes self-consistent.")
 
 
+def _test_generic_fitting():
+    """Generic Fitting (fitting_correlations registry).
+
+    1. Equivalence: Fitting reproduces Valve / Bend / Contraction_Expansion
+       dP exactly, forward and through _reversed_component.  The
+       contraction/diffuser pair guards the reference-diameter conversion
+       (contraction K is quoted on the downstream pipe, diffuser K on the
+       upstream pipe).
+    2. Inverse: dmdot(dP(Q)) recovers Q, Re-dependent and Re-independent.
+    3. Diverging tee as two leg fittings beside a lossless junction:
+       converges, and each leg's ComponentResult dP equals the Crane K
+       applied to the *combined-stream* velocity head,
+       K_raw * rho * v_comb^2 / 2 with v_comb = Q_leg / (share * A_run).
+    4. save()/load() round trip reproduces the solve.
+    """
+    import os
+    import tempfile
+    import fluids.fittings as ff
+    from incompressible import (
+        Bend, Contraction_Expansion, Fitting, Incompressible_Fluid,
+        Line_Segment, Valve,
+    )
+
+    fluid = Incompressible_Fluid(
+        density=ureg.Quantity(998.0, "kg/m^3"),
+        viscosity=ureg.Quantity(1.0, "cP"),
+    )
+    rho = fluid.density_si
+    Q = ureg.Quantity(0.02, "m^3/s")
+    D1, D2 = 0.0779, 0.1023          # 3-in and 4-in sch 40 IDs [m]
+
+    # --- 1. equivalence with the dedicated classes ---------------------------
+    pairs = [
+        (Fitting("K_gate_valve_Crane", {"D1": D1, "D2": D2, "angle": 20}),
+         Valve(Di=D2, K=ff.K_gate_valve_Crane(D1=D1, D2=D2, angle=20))),
+        (Fitting("bend_rounded", {"Di": D2, "angle": 90, "bend_diameters": 1.5,
+                                  "roughness": 4.5e-5}),
+         Bend(Di=D2, ang_deg=90, bend_dias=1.5, roughness=4.5e-5)),
+        (Fitting("contraction_sharp", {"Di1": D2, "Di2": D1}),
+         Contraction_Expansion(Di_US=D2, Di_DS=D1)),
+        (Fitting("diffuser_sharp", {"Di1": D1, "Di2": D2}),
+         Contraction_Expansion(Di_US=D1, Di_DS=D2)),
+    ]
+    for fit, ref in pairs:
+        for label, a, b in (
+            ("fwd", fit, ref),
+            ("rev", _reversed_component(fit), _reversed_component(ref)),
+        ):
+            dP_a, dP_b = a.dP(fluid, Q), b.dP(fluid, Q)
+            rel = abs(dP_a - dP_b) / abs(dP_b)
+            print(f"[fitting-equiv]  {fit.correlation:20s} {label}: "
+                  f"{dP_a:+10.3f} Pa vs {dP_b:+10.3f} Pa (rel {rel:.1e})")
+            assert rel < 1e-10, f"{fit.correlation} {label} mismatch"
+
+    # --- 2. inverse round trip -------------------------------------------------
+    for fit in (pairs[0][0], pairs[1][0], pairs[2][0]):
+        P1 = 5.0e5
+        mdot = fit.dmdot(fluid, P1, P1 + fit.dP(fluid, Q))
+        rel = abs(mdot / rho - Q.magnitude) / Q.magnitude
+        print(f"[fitting-dmdot]  {fit.correlation:20s} rel err {rel:.1e}")
+        assert rel < 1e-8
+
+    # --- 2b. 2-K / 3-K units, fail-fast inputs, clamp warning -----------------
+    # Hooper2K takes Di in inches, Darby3K in meters: compare against direct
+    # fluids calls in each function's own units.
+    D_m = 0.1023
+    v = Q.magnitude / (math.pi * D_m ** 2 / 4.0)
+    Re = rho * v * D_m / fluid.viscosity_si
+    ell = "Elbow, 90°, Standard (R/D = 1), Screwed"
+    for fit, K_direct in (
+        (Fitting("Hooper2K", {"Di": D_m, "name": ell}),
+         ff.Hooper2K(Di=D_m / 0.0254, Re=Re, name=ell)),
+        (Fitting("Darby3K", {"Di": D_m, "name": "Valve, Globe valve, standard, β = 1"}),
+         ff.Darby3K(Di=D_m, Re=Re, name="Valve, Globe valve, standard, β = 1")),
+    ):
+        dP_direct = -K_direct * 0.5 * rho * v ** 2
+        rel = abs(fit.dP(fluid, Q) - dP_direct) / abs(dP_direct)
+        print(f"[fitting-2K3K]  {fit.correlation:9s} K={K_direct:.4f}  rel {rel:.1e}")
+        assert rel < 1e-12
+
+    # Low-Re inversion: the 2-K K1/Re term makes the K(Re) fixed point
+    # contract slowly; it must still converge without warning.
+    oil = Incompressible_Fluid(density=900.0, viscosity=0.5)
+    hk = Fitting("Hooper2K", {"Di": 0.05, "name": "Valve, Globe, Standard"})
+    Q_oil = ureg.Quantity(2e-4, "m^3/s")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m_oil = hk.dmdot(oil, 5e5, 5e5 + hk.dP(oil, Q_oil))
+    rel = abs(m_oil / 900.0 - 2e-4) / 2e-4
+    print(f"[fitting-2K3K]  low-Re Hooper2K dmdot round trip rel {rel:.1e}")
+    assert rel < 1e-7
+
+    # Inputs fluids rejects must fail at construction, not mid-solve.
+    for corr, params in (("Hooper2K", {"Di": D_m, "name": "nope"}),
+                         ("contraction_conical", {"Di1": D2, "Di2": D1})):
+        try:
+            Fitting(corr, params)
+        except ValueError as exc:
+            print(f"[fitting-badinput]  {corr}: {exc}")
+        else:
+            raise AssertionError(f"{corr} accepted invalid params")
+
+    # Converging-branch leg carrying 10 % of the flow: K < 0 is clamped,
+    # and the warning states the ignored gain in Pa.
+    cb = Fitting("K_branch_converging_Crane", {"D_run": D2, "D_branch": D2},
+                 branch_fraction=0.1, name="merge-branch")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dP_cb = cb.dP(fluid, ureg.Quantity(0.002, "m^3/s"))
+    msgs = [str(w.message) for w in caught]
+    print(f"[fitting-clamp]  K_raw={cb.K_raw_last:+.3f}, dP={dP_cb}  "
+          f"warning: {msgs[0] if msgs else None}")
+    assert dP_cb == 0.0 and len(msgs) == 1 and " Pa." in msgs[0]
+
+    # --- 3. diverging tee ------------------------------------------------------
+    D_run, D_br = ureg.Quantity(4.026, "inch"), ureg.Quantity(3.068, "inch")
+    f_assumed = 0.4
+    tee_run = Fitting("K_run_diverging_Crane",
+                      {"D_run": D_run, "D_branch": D_br},
+                      branch_fraction=f_assumed, name="tee-run")
+    tee_br  = Fitting("K_branch_diverging_Crane",
+                      {"D_run": D_run, "D_branch": D_br},
+                      branch_fraction=f_assumed, name="tee-branch")
+    assert tee_run.reversed_shadow().correlation == "K_run_converging_Crane"
+
+    def pipe(D, L_ft, name):
+        return Line_Segment(roughness=ureg.Quantity(0.00015, "ft"), id_val=D,
+                            length=ureg.Quantity(L_ft, "ft"),
+                            elevation_change=ureg.Quantity(0.0, "ft"),
+                            name=name)
+
+    net = Network()
+    net.add_node("IN",    Q_ext=Q)
+    net.add_node("J")
+    net.add_node("OUT_R", P=ureg.Quantity(50.0, "psi"))
+    net.add_node("OUT_B", P=ureg.Quantity(50.0, "psi"))
+    net.add_edge("header", "IN", "J",    [pipe(D_run, 100.0, "hdr")])
+    net.add_edge("run",    "J", "OUT_R", [tee_run, pipe(D_run, 300.0, "p-run")])
+    net.add_edge("branch", "J", "OUT_B", [tee_br,  pipe(D_br,  200.0, "p-br")])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = net.solve(fluid)
+    assert res.converged
+
+    # With the branch taking < 50 % of the flow, Crane's diverging-run K is
+    # slightly negative (a small pressure gain); the Fitting clamps it to 0
+    # and warns exactly once for that instance.
+    clamp_msgs = [w for w in caught if "Clamped to K = 0" in str(w.message)]
+    assert len(clamp_msgs) == 1 and "tee-run" in str(clamp_msgs[0].message)
+
+    A_run = math.pi * D_run.to("m").magnitude ** 2 / 4.0
+    Q_run, Q_br = res["Q_m3s"]["run"], res["Q_m3s"]["branch"]
+    print(f"[fitting-tee]  solved branch share {Q_br / (Q_run + Q_br):.3f} "
+          f"(assumed {f_assumed})")
+    for comp, Q_leg, share in ((tee_run, Q_run, 1.0 - f_assumed),
+                               (tee_br,  Q_br,  f_assumed)):
+        comp.K_inlet()                            # refresh K_raw_last
+        v_comb  = Q_leg / (share * A_run)
+        K_used  = max(comp.K_raw_last, 0.0)
+        dP_hand = -K_used * 0.5 * rho * v_comb ** 2
+        dP_net  = res.component(comp).dP_Pa
+        err = abs(dP_net - dP_hand)
+        print(f"[fitting-tee]  {comp.name:10s} K_raw={comp.K_raw_last:+.4f}  "
+              f"dP {dP_net:+9.2f} Pa  hand {dP_hand:+9.2f} Pa (err {err:.1e} Pa)")
+        assert err <= 1e-9 * max(abs(dP_hand), 1.0)
+
+    # --- 4. persistence ----------------------------------------------------------
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "tee.hydnet.json")
+        net.save(path)
+        res2 = Network.load(path).solve(fluid)
+    for node in ("IN", "J"):
+        assert abs(res2["P_Pa"][node] - res["P_Pa"][node]) < 1e-6
+    print("[fitting-tee]  save/load round trip reproduces node pressures")
+
+
 if __name__ == "__main__":
     # _test_single_segment()
     # print()
@@ -2233,3 +2417,5 @@ if __name__ == "__main__":
     # print()
     # _test_three_modes()
     _test_numerous_viscosities()
+    print()
+    _test_generic_fitting()

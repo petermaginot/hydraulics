@@ -52,6 +52,11 @@ Orifice  (inherits Base_Orifice)
     Reader-Harris-Gallagher correlation via the python fluids library (or Cd_override), converted to K,
     then compressible_dA() with a throat of Cd * bore area.
 
+Fitting  (inherits Base_Fitting)
+    Generic fitting: K from any correlation in fitting_correlations.py,
+    re-referenced to the inlet velocity head, then
+    compressible_changing_area_K() (constant or changing area).
+
 Module-level functions
 ----------------------
 _resolve_mdot(flow_rate, abstract_state)
@@ -140,6 +145,7 @@ from component_classes import (
     Base_Valve,
     Base_CheckValve,
     Base_Orifice,
+    Base_Fitting,
     downsample_profile,
 )
 
@@ -1330,6 +1336,201 @@ class Contraction_Expansion(Base_Contraction_Expansion):
                 raise ChokedFlowError(*choke) from exc
             except _NoChokeBracketError:
                 raise exc
+
+
+# ---------------------------------------------------------------------------
+# Fitting -- compressible child class (generic K correlation)
+# ---------------------------------------------------------------------------
+
+class Fitting(Base_Fitting):
+    """Generic K-correlation fitting with compressible pressure/temperature
+    calculation.
+
+    Modeled as adiabatic.  Inherits correlation lookup, geometry and
+    validation from Base_Fitting.  Every correlation goes through one
+    kernel, compressible_changing_area_K(fs, A_out, K_in): with equal
+    areas this is the same path as Valve's no-constriction branch, with
+    unequal areas the same as Contraction_Expansion.dP_dT.
+
+    Constructor arguments are inherited from Base_Fitting
+    (correlation, params, branch_fraction, name).
+    """
+
+    def _K_at(self, mdot, mu, rho_in=None):
+        """Inlet-referenced K at mass flow mdot [kg/s].  mu is only used
+        when the correlation depends on Re; rho_in (inlet density) only to
+        report the ignored pressure gain if the negative-K clamp fires."""
+        Re = self.reynolds(mdot, mu) if self.uses_Re else None
+        dyn_head = None
+        if rho_in:
+            v_in = mdot / (rho_in * self.inlet_area_si)
+            dyn_head = 0.5 * rho_in * v_in ** 2
+        return self.K_inlet(Re, dyn_head_in=dyn_head)
+
+    def _lossless_error(self, caller):
+        why = (" (K clamped to 0 from a negative correlation value "
+               f"K_raw={self.K_raw_last:.4g})" if self._clamped_last else "")
+        return ValueError(
+            f"{caller}: cannot solve for mdot with K=0{why} and equal areas "
+            f"(lossless fitting has no P2 < P_in solution)."
+        )
+
+    def dP_dT(self, fs, mu=None):
+        """Outlet conditions for a compressible fluid passing through the
+        fitting.
+
+        Absorbs any inlet-area discontinuity isentropically, evaluates K
+        (Reynolds number from the inlet state when the correlation needs
+        it), then calls compressible_changing_area_K().  On return fs.A is
+        the fitting's outlet area.
+
+        Args:
+            fs : FlowState at the upstream connection (static).  fs.AS must
+                 be at the inlet (P, T); mutated in place to outlet state.
+            mu : float or None, viscosity [Pa*s] for the Reynolds number.
+                 If None and the correlation needs Re, CoolProp is queried
+                 (falling back to Lee-Gonzalez-Eakin).
+
+        Returns:
+            None.  fs is mutated in place.
+        """
+        A_in  = self.inlet_area_si
+        A_out = self.outlet_area_si
+        if fs.mdot == 0.0:
+            # No flow: no loss and no area-change state change.  (The area
+            # kernels reject a zero inlet Mach number, so short-circuit.)
+            fs.A = A_out
+            return
+        _area_match(fs, A_in)
+
+        if self.uses_Re and mu is None:
+            mu = _viscosity_or_LGE(fs.AS, fs.T, fs.rho)
+        K = self._K_at(fs.mdot, mu, rho_in=fs.rho)
+
+        if K == 0.0 and A_in == A_out:
+            return                          # lossless, no area change
+        compressible_changing_area_K(fs, A_out, K=K)
+
+    def dmdot_dT(self, fs, P2):
+        """Inverse of dP_dT: solve for the mass flow rate that produces
+        outlet pressure P2, then mutate fs to the outlet state.
+
+        Drives compressible_changing_area_K through
+        _solve_mdot_for_outlet_P (as Valve.dmdot_dT / Contraction_Expansion
+        .dmdot_dT).  When K depends on Re, an outer K <-> mdot fixed-point
+        loop wraps that inversion (as Bend.dmdot_dT); otherwise one pass.
+
+        Args:
+            fs : FlowState at the upstream connection (static).  fs.AS must
+                 be at the inlet (P, T); fs.mdot is consulted only as an
+                 optional seed and is overwritten.  Mutated in place.
+            P2 : float, target outlet pressure [Pa].
+
+        Returns:
+            None.  fs is mutated in place.
+
+        Raises:
+            ValueError          : if P2 >= inlet pressure, or the fitting is
+                                  lossless with equal areas.
+            NotImplementedError : for expansion correlations (same reason as
+                                  Contraction_Expansion.dmdot_dT: kinetic
+                                  recovery reverses the residual sign).
+            ChokedFlowError     : if P2 is below the fitting's choke limit.
+        """
+        caller = f"{type(self).__name__}.dmdot_dT"
+        if self.entry.area_change == "expansion":
+            raise NotImplementedError(
+                f"{caller}: inversion of expansion correlations "
+                f"({self.correlation}) is not implemented.  Kinetic recovery "
+                f"usually exceeds the K loss (P_out > P_in), reversing the "
+                f"residual sign convention of the shared mdot solver."
+            )
+
+        A_in  = self.inlet_area_si
+        A_out = self.outlet_area_si
+        _area_match(fs, A_in)
+
+        if P2 >= fs.P:
+            raise ValueError(
+                f"{caller}: P2 must be strictly less than the inlet pressure "
+                f"(got P2={P2:.4g} Pa, P_in={fs.P:.4g} Pa)."
+            )
+
+        P1     = fs.P
+        T1     = fs.T
+        rho_in = fs.rho
+        mu     = _viscosity_or_LGE(fs.AS, T1, rho_in) if self.uses_Re else None
+
+        # Loose upper bound on the subsonic mass flow at the smaller area;
+        # the K-limited choke is lower and the helper's retreat finds it.
+        mdot_choked = _subsonic_mdot_bound(fs, min(A_in, A_out))
+
+        if fs.mdot > 0.0:
+            mdot_seed = fs.mdot
+        else:
+            # Incompressible guess with K ~ 1; only seeds the first K.
+            mdot_seed = A_in * math.sqrt(2.0 * (P1 - P2) * rho_in)
+
+        def forward_with_live_K(mdot_trial):
+            _safe_flowstate_update_PT(fs, P1, T1)
+            fs.A    = A_in
+            fs.mdot = mdot_trial
+            compressible_changing_area_K(
+                fs, A_out, K=self._K_at(mdot_trial, mu, rho_in),
+                skip_choke_check=True,
+            )
+
+        _MDOT_REL_TOL = 1.0e-4
+        for _ in range(8):
+            K = self._K_at(mdot_seed, mu, rho_in)
+            if K <= 0.0 and A_in == A_out:
+                raise self._lossless_error(caller)
+
+            def forward_at_mdot(mdot_trial, K=K):
+                # skip_choke_check=True: mdot_hi is capped at
+                # 0.95*mdot_choked by _solve_mdot_for_outlet_P.
+                _safe_flowstate_update_PT(fs, P1, T1)
+                fs.A    = A_in
+                fs.mdot = mdot_trial
+                compressible_changing_area_K(fs, A_out, K=K,
+                                             skip_choke_check=True)
+
+            mdot_guess = A_in * math.sqrt(2.0 * (P1 - P2) * rho_in / max(K, 1e-6))
+            try:
+                mdot_new = _solve_mdot_for_outlet_P(
+                    fs, P2,
+                    forward_at_mdot=forward_at_mdot,
+                    mdot_choked=mdot_choked,
+                    mdot_guess=mdot_guess,
+                    mdot_hi_frac=_upper_bracket_frac(mdot_guess, mdot_choked),
+                    caller_name=caller,
+                )
+            except RuntimeError as exc:
+                # Bracket failure: the fitting cannot subsonically attain
+                # P2.  Report the friction-limited choke (see
+                # Valve.dmdot_dT), re-evaluating K at every trial mdot.
+                try:
+                    choke = _fanno_choke_mdot(
+                        forward_with_live_K, fs,
+                        mdot_seed=0.1 * mdot_choked,
+                        mdot_infeasible=mdot_choked,
+                    )
+                    raise ChokedFlowError(*choke) from exc
+                except _NoChokeBracketError:
+                    raise exc
+
+            if not self.uses_Re:
+                return
+            if abs(mdot_new - mdot_seed) <= _MDOT_REL_TOL * max(mdot_new, 1e-30):
+                return
+            mdot_seed = mdot_new
+
+        warnings.warn(
+            f"{caller}: K <-> mdot fixed point did not converge within 8 "
+            f"iterations ({self.correlation}, last mdot={mdot_seed:.4g} kg/s).  "
+            f"Result reflects the final iterate.",
+            UserWarning,
+        )
 
 
 # ---------------------------------------------------------------------------

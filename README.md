@@ -86,6 +86,90 @@ Dimension storage for a valve fitting. Stores the pipe inner diameter and a pre-
 ### `Base_Contraction_Expansion`
 Dimension storage for an abrupt contraction or expansion fitting. Stores upstream and downstream inner diameters. If `Di_US == Di_DS` there is no area change and the fitting has no effect.
 
+### `Base_Fitting` — generic K-correlation fitting
+One class for any K-factor correlation registered in [fitting_correlations.py](fitting_correlations.py), so a new fitting type needs a registry entry rather than a new class. It is constructed as `Fitting(correlation, params, *, branch_fraction=None, name=None)`.
+- `correlation` names a registry entry.
+- `params` holds the correlation's keyword arguments, spelled exactly as in the [fluids.fittings docs](https://fluids.readthedocs.io/fluids.fittings.html).
+  - Lengths accept pint Quantities or SI floats; everything else is a plain number or string.
+  - Leave out `Re`, `Q_run` and `Q_branch`; the Fitting supplies those itself.
+  - It is a dict rather than `**kwargs` because `Hooper2K` / `Darby3K` have their own `name` argument.
+
+```python
+from incompressible import Fitting            # or compressible_flow.Fitting
+gate = Fitting("K_gate_valve_Crane", {"D1": ureg.Quantity(3, "inch"),
+                                      "D2": ureg.Quantity(4.026, "inch"), "angle": 20})
+ell  = Fitting("Hooper2K", {"Di": ureg.Quantity(4.026, "inch"), "name": "Elbow, 90°, Standard (R/D = 1), Screwed"})
+```
+
+Built-in registry entries:
+
+| Group | Correlations |
+|---|---|
+| Crane valves | gate, globe, ball, plug, butterfly, angle, diaphragm |
+| Bends | `bend_rounded`, `bend_miter` |
+| Area changes | `contraction_sharp` / `diffuser_sharp`, `contraction_conical` / `diffuser_conical` |
+| Crane tee legs | `K_{run,branch}_{converging,diverging}_Crane` |
+| Two- and three-K methods | `Hooper2K`, `Darby3K` |
+
+Check-valve correlations are deliberately absent: a Fitting never seals, so use `CheckValve` for that.
+
+**K convention.** The fluids correlations quote K against different velocity heads:
+- Crane valves: the pipe ID.
+- Contractions: the downstream pipe.
+- Diffusers: the upstream pipe.
+- Tees: the combined stream in the run pipe.
+
+Some also take diameters in different units; `Hooper2K` wants inches. Each registry entry records those facts, and `K_inlet()` re-references every K to the fitting's own **inlet** velocity head:
+
+`K_in = K_raw · (Q_ref/Q_in)² · (D_in/D_ref)⁴`
+
+This matches every other component in the repo.
+
+**Negative K** comes from some Crane tee legs and means a pressure gain from momentum transfer. The compressible kernels require K ≥ 0, so `K_inlet()` clamps K to 0 in both regimes and warns once per instance. The warning states the ignored gain in Pa at the flow where it fired, and `K_raw_last` keeps the unclamped value.
+
+How large the gain can be depends on the leg. These are the most negative `K_raw` values, in combined-stream velocity heads, over β = D_branch/D_run ∈ [0.3, 1], angles of 30–90° and all splits:
+
+| Leg | Most negative K_raw | When |
+|---|---|---|
+| Diverging run | −0.07 | only when β² > 0.4 and the branch takes under half the flow |
+| Diverging branch | never negative | — |
+| Converging branch | −0.9 | branch carrying a small share of the flow |
+| Converging run | −18 | strongly reduced branch carrying nearly all the flow (a jet-pump effect) |
+
+The clamp is negligible for diverging tees but can discard a large gain on a converging one, so read the warning.
+
+Invalid inputs are rejected at construction: the correlation is evaluated once (at Re = 1e5 if it needs a Reynolds number). Examples are an unknown Hooper/Darby `name`, or a conical fitting with neither `l` nor `angle`. Without this check they would only surface mid-solve as an unexplained non-convergence. `reynolds()` is floored at 1 so the 2-K/3-K `K1/Re` term stays finite at zero flow.
+
+**Tees.** Network nodes are lossless, so model a tee as two ordinary Fittings next to the junction, one per leg.
+- For a diverging (splitting) tee, put them at the start of each outlet edge.
+- For a converging (merging) tee, put them at the end of each inlet edge.
+- Pass the same `branch_fraction = Q_branch / Q_combined` to both legs.
+
+Each leg only sees its own edge's flow, so the split is an assumption and the solver does not check it against the solved split.
+
+*Reducing tees (D_branch ≠ D_run).* Nodes carry no kinetic term, so the two regimes treat the branch leg's velocity change differently:
+- The compressible solver applies an isentropic area change from the junction's area to the leg's pipe area, at the leg's own flow (`_area_match`).
+- The incompressible solver applies nothing.
+
+Neither is ½ρ(v_leg² − v_comb²), so the regimes differ slightly for reducing tees. Give the junction `diameter = D_run` so the compressible side at least starts from the combined pipe's area.
+
+```python
+f = 0.4
+run    = Fitting("K_run_diverging_Crane",    {"D_run": D4, "D_branch": D3}, branch_fraction=f)
+branch = Fitting("K_branch_diverging_Crane", {"D_run": D4, "D_branch": D3}, branch_fraction=f)
+net.add_edge("run",    "J", "OUT_R", [run,    pipe_4in])
+net.add_edge("branch", "J", "OUT_B", [branch, pipe_3in])
+```
+
+**Reverse flow.** `reversed_shadow()` returns the same hardware with the flow reversed:
+- A contraction becomes the matching diffuser, with `Di1`/`Di2` swapped.
+- A diverging tee leg becomes the converging one, with the same `branch_fraction`.
+- Symmetric fittings return themselves.
+
+The network solvers call it through `_reversed_component()`.
+
+**Adding a correlation.** Call `fitting_correlations.register_correlation(name, KCorrelation(...))`. `func` can be any callable that returns K; the `KCorrelation` docstring lists the metadata fields. Saved networks store the correlation name and its SI params under `kind: "fitting"`.
+
 ### Module-level helpers
 - `_to_si(val, unit)` — convert a pint `Quantity` or plain float to an SI float magnitude.
 - `_resolve_id(id_si, od_si, wt_si, tol)` — resolve inner diameter from any combination of ID / OD / WT, warning when all three are supplied and disagree.
@@ -134,6 +218,9 @@ Adds `dP(fluid, flow_rate, P_inlet=None)` using the Reader-Harris-Gallagher disc
 
 ### `Contraction_Expansion` (inherits `Base_Contraction_Expansion`)
 Adds `dP(fluid, flow_rate)` returning the total static pressure change (Bernoulli velocity-head exchange + permanent K-factor loss). Returns 0 when `Di_US == Di_DS`. Adds `dmdot(fluid, P_inlet, P_outlet)` — an analytic inverse of the quadratic relationship `dP_static = 0.5·ρ·Q²·β` (β is geometry-only), supports both contraction and expansion directions.
+
+### `Fitting` (inherits `Base_Fitting`)
+Adds `dP(fluid, flow_rate)` with the same convention as `Contraction_Expansion`: `½ρ(v_in² − v_out²) − K_in·½ρv_in²`. The Bernoulli term vanishes when the inlet and outlet areas are equal. Adds `dmdot(fluid, P_inlet, P_outlet)`, the analytic β inverse. For Re-dependent correlations, a short K(Re) fixed-point loop wraps it.
 
 ### Module-level functions
 - **`dP_friction(fluid, flow_rate, flow_area, eps, D_h, dL)`** — Darcy-Weisbach friction loss for a uniform pipe length.
@@ -196,6 +283,18 @@ Both methods model forward passage only: reverse flow is blocked exactly by the 
 
 ### `Contraction_Expansion` (inherits `Base_Contraction_Expansion`)
 Modeled as adiabatic. Adds **`dP_dT(fs)`** which absorbs any inlet-area discontinuity to land at `A_US`, obtains the K-factor from `fluids.fittings.contraction_sharp()` (for contractions; the result is converted from a downstream- to an upstream-velocity reference) or `diffuser_sharp()` (for expansions), then delegates to `compressible_changing_area_K()`. On return `fs.A == A_DS`.
+
+### `Fitting` (inherits `Base_Fitting`)
+Modeled as adiabatic.
+
+**`dP_dT(fs, mu=None)`**:
+1. Absorbs any inlet-area discontinuity.
+2. Evaluates `K_in`. When the correlation needs a Reynolds number, it uses the inlet state with viscosity from CoolProp, falling back to Lee-Gonzalez-Eakin.
+3. Calls `compressible_changing_area_K(fs, A_out, K_in)`.
+
+Every correlation goes through this one kernel. It reproduces `Valve` (no constriction) and `Contraction_Expansion` exactly. It agrees with `Bend`, which uses the linearised `compressible_K`, to about 1e-4 of the dP.
+
+**`dmdot_dT(fs, P2)`** is the inverse, built on the same shared mdot solver as `Valve` / `Contraction_Expansion`. For Re-dependent correlations a K ↔ mdot fixed-point loop wraps it, as in `Bend`. Expansion correlations raise `NotImplementedError`, the same limitation as `Contraction_Expansion.dmdot_dT`.
 
 ### `Orifice` (inherits `Base_Orifice`)
 Square-edged concentric orifice plate, modeled as adiabatic. Geometry is the pipe inner diameter `Di`, bore diameter `Do`, tap type (`'corner'`, `'D and D/2'`, or `'flange'`), and an optional `Cd_override`; a `UserWarning` fires when `beta = Do/Di` falls outside the ISO 5167-2 correlation range 0.10–0.75.

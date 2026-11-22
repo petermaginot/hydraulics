@@ -36,6 +36,11 @@ Orifice  (inherits Base_Orifice)
 Contraction_Expansion  (inherits Base_Contraction_Expansion)
     Adds dP() using Bernoulli velocity-head exchange plus K-factor loss.
 
+Fitting  (inherits Base_Fitting)
+    Generic fitting: K from any correlation in fitting_correlations.py,
+    re-referenced to the inlet velocity head.  Same Bernoulli + K-loss
+    convention as Contraction_Expansion.
+
 Module-level functions
 ----------------------
 _resolve_flow_rate(flow_rate, rho_si)
@@ -73,6 +78,7 @@ from component_classes import (
     Base_Valve,
     Base_CheckValve,
     Base_Orifice,
+    Base_Fitting,
     _to_si,
     _resolve_id,
     _flow_props_from_id,
@@ -1220,6 +1226,124 @@ class Contraction_Expansion(Base_Contraction_Expansion):
                 f"must match the sign of beta."
             )
         Q = math.sqrt(Q_squared)
+        return rho * Q
+
+
+# ---------------------------------------------------------------------------
+# Fitting -- incompressible child class (generic K correlation)
+# ---------------------------------------------------------------------------
+
+class Fitting(Base_Fitting):
+    """Generic K-correlation fitting with incompressible pressure-drop
+    calculation.
+
+    Inherits correlation lookup, geometry and validation from Base_Fitting.
+    Uses the same pressure convention as Contraction_Expansion: a
+    Bernoulli velocity-head exchange between the inlet and outlet areas
+    (zero when they are equal) plus the permanent loss
+    K_in * rho * v_in^2 / 2, with K_in from Base_Fitting.K_inlet().
+
+    Constructor arguments are inherited from Base_Fitting
+    (correlation, params, branch_fraction, name).
+    """
+
+    def _K_at(self, fluid, Q):
+        """Inlet-referenced K at volumetric flow Q [m^3/s]."""
+        rho = fluid.density_si
+        Re = None
+        if self.uses_Re:
+            Re = self.reynolds(rho * Q, fluid.viscosity_si)
+        v_in = Q / self.inlet_area_si
+        return self.K_inlet(Re, dyn_head_in=0.5 * rho * v_in ** 2)
+
+    def dP(self, fluid, flow_rate):
+        """Static pressure change through the fitting [Pa].
+
+            dP = 0.5*rho*(v_in^2 - v_out^2) - K_in * 0.5*rho*v_in^2
+
+        Args:
+            fluid     : Incompressible_Fluid instance.
+            flow_rate : pint Quantity -- volumetric or mass flow rate.
+                        Same conventions as Line_Segment.dP().
+
+        Returns:
+            float, pressure change [Pa].  <= 0 unless an expansion recovers
+            more velocity head than it loses.
+        """
+        rho = fluid.density_si
+        Q   = _resolve_flow_rate(flow_rate, rho)
+        v_in  = Q / self.inlet_area_si
+        v_out = Q / self.outlet_area_si
+        K = self._K_at(fluid, Q)
+        return 0.5 * rho * (v_in ** 2 - v_out ** 2) - K * 0.5 * rho * v_in ** 2
+
+    def dmdot(self, fluid, P_inlet, P_outlet):
+        """Mass flow rate [kg/s] producing the requested pressure change.
+
+        For a fixed K, dP() is proportional to Q^2:
+
+            P_outlet - P_inlet = 0.5 * rho * Q^2 * beta
+            beta = (1/A_in^2 - 1/A_out^2) - K/A_in^2
+
+        and inverts analytically (as Contraction_Expansion.dmdot).  When K
+        depends on Re, a fixed-point loop re-evaluates K at the new Q until
+        Q settles to 1e-8 relative (2-3 passes at turbulent Re; the 2-K /
+        3-K methods contract only ~0.5 per pass at low Re, hence the
+        50-pass cap -- each pass is one cheap correlation call).
+
+        Args:
+            fluid    : Incompressible_Fluid instance.
+            P_inlet  : float, absolute static pressure at inlet [Pa].
+            P_outlet : float, absolute static pressure at outlet [Pa].
+
+        Returns:
+            float, mass flow rate [kg/s].  Positive (forward flow).
+
+        Raises:
+            ValueError : if the fitting is lossless with equal areas (any Q
+                         gives P_inlet == P_outlet), or no real forward
+                         solution exists for the pressure pair.
+        """
+        rho   = fluid.density_si
+        A_in  = self.inlet_area_si
+        A_out = self.outlet_area_si
+        dP_static = P_outlet - P_inlet
+        name = type(self).__name__
+
+        def Q_for(K):
+            beta = (1.0 / A_in ** 2 - 1.0 / A_out ** 2) - K / A_in ** 2
+            if beta == 0.0:
+                why = (" (K clamped to 0 from a negative correlation value "
+                       f"K_raw={self.K_raw_last:.4g})"
+                       if self._clamped_last else "")
+                raise ValueError(
+                    f"{name}.dmdot: lossless fitting with equal areas "
+                    f"(K=0{why}); any flow gives P_outlet == P_inlet."
+                )
+            Q_squared = 2.0 * dP_static / (rho * beta)
+            if Q_squared <= 0.0:
+                raise ValueError(
+                    f"{name}.dmdot: no real forward solution "
+                    f"(P_inlet={P_inlet:.6g} Pa, P_outlet={P_outlet:.6g} Pa, "
+                    f"beta={beta:.6g}).  Forward flow needs P_inlet > "
+                    f"P_outlet unless an expansion recovers pressure."
+                )
+            return math.sqrt(Q_squared)
+
+        if not self.uses_Re:
+            return rho * Q_for(self.K_inlet())
+
+        Q = Q_for(self.K_inlet(Re=1e6))   # high-Re seed, refined below
+        for _ in range(50):
+            Q_new = Q_for(self._K_at(fluid, Q))
+            if abs(Q_new - Q) <= 1e-8 * Q_new:
+                return rho * Q_new
+            Q = Q_new
+        warnings.warn(
+            f"{name}.dmdot: K(Re) fixed point did not converge in 50 "
+            f"iterations ({self.correlation}).",
+            UserWarning, stacklevel=2,
+        )
         return rho * Q
 
 

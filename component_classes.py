@@ -37,6 +37,12 @@ Base_Orifice
     Calculates the discharge coefficeint Cd from the fluids library. Alternatively, a discharge
     coefficient can be manually supplied.
 
+Base_Fitting
+    A generic fitting whose K comes from any correlation registered in
+    fitting_correlations.py (Crane valves, bends, conical/sharp area
+    changes, Crane tee legs, Hooper 2-K, Darby 3-K).  K is always
+    re-referenced to the fitting's own inlet velocity head.
+
 Module-level helpers
 --------------------
 _to_si(val, unit)
@@ -53,6 +59,10 @@ import csv
 import math
 import warnings
 from pint import UnitRegistry
+
+from fitting_correlations import (
+    correlation_arguments, evaluate_K, get_correlation,
+)
 
 ureg = UnitRegistry()
 
@@ -1486,5 +1496,370 @@ class Base_Orifice:
             Do=payload["Do_m"],
             taps=payload.get("taps", "corner"),
             Cd_override=payload.get("Cd_override"),
+            name=payload.get("name"),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Base_Fitting  (generic K-correlation fitting)
+# ---------------------------------------------------------------------------
+
+class Base_Fitting:
+    """Geometry storage for a fitting whose K comes from a registered
+    correlation (see fitting_correlations.py).
+
+    One class covers any correlation in ``fitting_correlations.CORRELATIONS``:
+    Crane valves, bends, conical/sharp area changes, Crane tee legs, and
+    the Hooper 2-K / Darby 3-K methods.  Physics subclasses
+    (incompressible.Fitting, compressible_flow.Fitting) call ``K_inlet()``
+    and apply the loss; this class only stores and validates the inputs.
+
+    K convention: ``K_inlet()`` always returns K referenced to the
+    fitting's own inlet velocity head, whatever velocity head the
+    underlying correlation uses (see the fitting_correlations module
+    docstring for the conversion).
+
+    Tees.  Network nodes are lossless, so a tee is modelled as two
+    ordinary fittings next to the junction node, one per leg:
+
+        diverging (split): fittings at the START of each outlet edge
+            J --[K_run_diverging_Crane]-- ...
+            J --[K_branch_diverging_Crane]-- ...
+        converging (merge): fittings at the END of each inlet edge
+            ... --[K_run_converging_Crane]-- J
+            ... --[K_branch_converging_Crane]-- J
+
+    Each leg fitting sees only its own edge's flow, so the split is
+    *assumed*: pass the same ``branch_fraction = Q_branch / Q_combined`` to
+    both legs.  The solver does not check it against the solved split.
+
+    Negative K.  Some Crane tee legs return K < 0, a pressure gain from
+    momentum transfer.  The compressible kernels require K >= 0, so
+    ``K_inlet()`` clamps to zero in both regimes and warns once per
+    instance, stating the ignored gain in Pa.  The size of the gain
+    depends on the leg.  Over beta = D_branch/D_run in [0.3, 1], angles of
+    30-90 deg and all splits, the most negative K_raw (in combined-stream
+    velocity heads) is:
+        diverging run     -0.07  (only when beta^2 > 0.4 and the branch
+                                  takes under half the flow)
+        diverging branch  never negative
+        converging branch -0.9   (branch carrying a small share)
+        converging run    -18    (strongly reduced branch carrying nearly
+                                  all the flow: a jet-pump effect)
+    So the clamp is negligible for diverging tees but can discard a large
+    gain on converging ones; read the warning.
+
+    Reverse flow.  ``reversed_shadow()`` returns the fitting that describes
+    the same hardware with the flow reversed (a sharp contraction becomes a
+    sharp expansion, a diverging tee leg a converging one).  The network
+    solvers pick it up through ``network._reversed_component``.
+
+    A Fitting never seals; check-valve correlations are not registered.
+    Use CheckValve for that.
+
+    Args:
+        correlation     : str.  Registry name, e.g. "K_gate_valve_Crane".
+        params          : dict of the correlation's keyword arguments,
+                          spelled exactly as the fluids function spells
+                          them (https://fluids.readthedocs.io/fluids.fittings.html).
+                          Lengths accept pint Quantities or SI floats [m];
+                          everything else is a plain number, string or bool.
+                          Leave out Re, Q_run and Q_branch -- the Fitting
+                          supplies them.  A dict (rather than **kwargs)
+                          because Hooper2K / Darby3K take their own `name`.
+        branch_fraction : float in (0, 1).  Q_branch / Q_combined.  Required
+                          for tee correlations, must be None otherwise.
+        name            : str, optional component name.
+    """
+
+    def __init__(self, correlation, params, *, branch_fraction=None, name=None):
+        self.name        = name
+        self.correlation = str(correlation)
+        entry    = get_correlation(self.correlation)
+        cls_name = self.__class__.__name__
+
+        params = dict(params or {})
+        required, accepted = correlation_arguments(entry)
+        unknown = set(params) - accepted
+        if unknown:
+            raise ValueError(
+                f"{cls_name}({self.correlation!r}): unknown parameter(s) "
+                f"{sorted(unknown)}.  Accepted: {sorted(accepted)}."
+            )
+
+        self.params_si = {}
+        for key, val in params.items():
+            if val is None:
+                continue                     # fall back to the fluids default
+            if key in entry.lengths:
+                self.params_si[key] = float(_to_si(val, "m"))
+            elif hasattr(val, "to"):
+                raise TypeError(
+                    f"{cls_name}({self.correlation!r}): parameter {key!r} is "
+                    f"not a length; pass a plain number, not a pint Quantity."
+                )
+            else:
+                self.params_si[key] = val
+
+        missing = required - set(self.params_si)
+        if missing:
+            raise ValueError(
+                f"{cls_name}({self.correlation!r}): missing required "
+                f"parameter(s) {sorted(missing)}."
+            )
+
+        diameter_keys = {entry.D_in, entry.D_out, entry.D_ref}
+        if entry.Re_D is not None:
+            diameter_keys.add(entry.Re_D)
+        for key in sorted(diameter_keys):
+            if self.params_si[key] <= 0.0:
+                raise ValueError(
+                    f"{cls_name}({self.correlation!r}): {key} must be a "
+                    f"positive length."
+                )
+
+        D_in  = self.params_si[entry.D_in]
+        D_out = self.params_si[entry.D_out]
+        if entry.area_change == "contraction" and not D_in > D_out:
+            raise ValueError(
+                f"{cls_name}({self.correlation!r}): a contraction needs "
+                f"{entry.D_in} > {entry.D_out} (got {D_in:.4g} m, {D_out:.4g} m)."
+            )
+        if entry.area_change == "expansion" and not D_in < D_out:
+            raise ValueError(
+                f"{cls_name}({self.correlation!r}): an expansion needs "
+                f"{entry.D_in} < {entry.D_out} (got {D_in:.4g} m, {D_out:.4g} m)."
+            )
+
+        method = self.params_si.get("method")
+        if (entry.methods is not None and method is not None
+                and method not in entry.methods):
+            raise ValueError(
+                f"{cls_name}({self.correlation!r}): method {method!r} not "
+                f"supported; choose from {list(entry.methods)}."
+            )
+
+        if entry.split_leg is not None:
+            if branch_fraction is None:
+                raise ValueError(
+                    f"{cls_name}({self.correlation!r}): tee correlations need "
+                    f"branch_fraction = Q_branch / Q_combined in (0, 1)."
+                )
+            branch_fraction = float(branch_fraction)
+            if not 0.0 < branch_fraction < 1.0:
+                raise ValueError(
+                    f"{cls_name}({self.correlation!r}): branch_fraction must "
+                    f"be in (0, 1) (got {branch_fraction})."
+                )
+        elif branch_fraction is not None:
+            raise ValueError(
+                f"{cls_name}({self.correlation!r}): branch_fraction only "
+                f"applies to tee correlations."
+            )
+        self.branch_fraction = branch_fraction
+
+        # Diagnostics.  Deliberately not named `K`: the compressible
+        # network's linear-theory guess treats a `.K` attribute as a fixed
+        # resistance, which a Re-dependent K is not.  (_edge_resistance has
+        # its own branch for Re-independent Fittings.)
+        self.K_raw_last    = None
+        self._clamp_warned = False
+        self._clamped_last = False
+
+        # Fail fast: evaluate the correlation once so inputs fluids rejects
+        # (unknown Hooper/Darby `name`, conical fitting with neither `l` nor
+        # `angle`, bad `method`, ...) surface here as a clear error rather
+        # than inside a network solve, where walk_edge would turn them into
+        # an unexplained non-convergence.  evaluate_K is called directly so
+        # this probe never trips or consumes the negative-K clamp warning.
+        try:
+            evaluate_K(
+                self.correlation, self.params_si,
+                Re=1e5 if entry.uses_Re else None,
+                branch_fraction=self.branch_fraction,
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"{cls_name}({self.correlation!r}): the correlation rejected "
+                f"its inputs: {exc}"
+            ) from exc
+
+    # -- registry metadata -----------------------------------------------------
+
+    @property
+    def entry(self):
+        return get_correlation(self.correlation)
+
+    @property
+    def uses_Re(self):
+        return self.entry.uses_Re
+
+    # -- geometry --------------------------------------------------------------
+
+    @property
+    def Di_si(self):
+        """Inlet pipe diameter [m] (duck-type compatibility with the other
+        fittings, whose velocity reference is `Di_si`)."""
+        return self.params_si[self.entry.D_in]
+
+    @property
+    def D_out_si(self):
+        """Outlet pipe diameter [m]."""
+        return self.params_si[self.entry.D_out]
+
+    @property
+    def inlet_area_si(self):
+        return math.pi * self.Di_si ** 2 / 4.0
+
+    @property
+    def outlet_area_si(self):
+        return math.pi * self.D_out_si ** 2 / 4.0
+
+    # -- K evaluation ----------------------------------------------------------
+
+    def reynolds(self, mdot, mu):
+        """Reynolds number at the correlation's Re diameter for mass flow
+        `mdot` [kg/s] and viscosity `mu` [Pa*s].  Re = 4*mdot / (pi*D*mu)
+        holds for any density, so it serves both regimes.  None if the
+        correlation does not use Re.
+
+        Floored at Re = 1: the 2-K / 3-K methods carry a K1/Re term that
+        divides by zero at mdot = 0 (the network probes zero flow).  The
+        floor only inflates K where the velocity head is ~0, so the
+        resulting dP is still ~0.
+        """
+        Re_D = self.entry.Re_D
+        if Re_D is None:
+            return None
+        D = self.params_si[Re_D]
+        return max(4.0 * abs(mdot) / (math.pi * D * mu), 1.0)
+
+    def K_inlet(self, Re=None, dyn_head_in=None, warn=True):
+        """K referenced to this fitting's inlet velocity head (>= 0).
+
+        Args:
+            Re          : Reynolds number from ``reynolds()``; required when
+                          ``uses_Re`` is True, ignored otherwise.
+            dyn_head_in : inlet dynamic head rho*v_in^2/2 [Pa], optional.
+                          Only used to state the ignored pressure gain in
+                          Pa if the negative-K clamp warning fires.
+            warn        : False suppresses (and does not consume) the
+                          negative-K warning; for flow-free uses such as
+                          the network's initial-guess resistance.
+
+        Negative correlation results are clamped to 0 (warned once per
+        instance; see the class docstring).  The unclamped correlation K is
+        kept in ``K_raw_last``, and ``_clamped_last`` records whether the
+        last call clamped.
+        """
+        K_in, K_raw = evaluate_K(
+            self.correlation, self.params_si, Re=Re,
+            branch_fraction=self.branch_fraction,
+        )
+        self.K_raw_last    = K_raw
+        self._clamped_last = K_in < 0.0
+        if not self._clamped_last:
+            return K_in
+
+        if warn and not self._clamp_warned:
+            self._clamp_warned = True
+            label = f"'{self.name}'" if self.name else self.correlation
+            gain = ""
+            if dyn_head_in is not None:
+                gain = (f"  Ignored pressure gain at the current flow: "
+                        f"{-K_in * dyn_head_in:.4g} Pa.")
+            warnings.warn(
+                f"{self.__class__.__name__} {label}: correlation gives "
+                f"K = {K_raw:.4g} < 0 on its reference velocity head "
+                f"({K_in:.4g} on this fitting's inlet head), i.e. a "
+                f"pressure gain.  Clamped to K = 0, so the gain is "
+                f"ignored.{gain}",
+                UserWarning,
+                stacklevel=3,
+            )
+        return 0.0
+
+    # -- reverse flow ----------------------------------------------------------
+
+    def reversed_shadow(self):
+        """Fitting describing this hardware with the flow reversed.
+
+        Returns self for symmetric correlations.  Otherwise builds the
+        ``reverse`` counterpart with the ``swap`` params exchanged and the
+        same branch_fraction.  Params the counterpart does not accept are
+        dropped; a ``method`` the counterpart does not support is dropped
+        (falling back to the counterpart's default method) with a warning.
+        """
+        entry = self.entry
+        if entry.reverse is None:
+            return self
+
+        rev_entry = get_correlation(entry.reverse)
+        params = dict(self.params_si)
+        for a, b in entry.swap:
+            va, vb = params.pop(a, None), params.pop(b, None)
+            if vb is not None:
+                params[a] = vb
+            if va is not None:
+                params[b] = va
+
+        _, accepted = correlation_arguments(rev_entry)
+        params = {k: v for k, v in params.items() if k in accepted}
+
+        method = params.get("method")
+        if (rev_entry.methods is not None and method is not None
+                and method not in rev_entry.methods):
+            del params["method"]
+            warnings.warn(
+                f"{self.__class__.__name__} {self.correlation!r}: reversed "
+                f"flow uses {entry.reverse!r}, which has no method "
+                f"{method!r}; using its default method instead.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        return type(self)(
+            entry.reverse, params,
+            branch_fraction=self.branch_fraction, name=self.name,
+        )
+
+    # -- display / persistence -------------------------------------------------
+
+    def __repr__(self):
+        Di_q  = ureg.Quantity(self.Di_si, "m")
+        extra = ""
+        if self.D_out_si != self.Di_si:
+            Do_q = ureg.Quantity(self.D_out_si, "m")
+            extra += f", D_out={Do_q.to('inch'):.4f~P}"
+        if self.branch_fraction is not None:
+            extra += f", branch_fraction={self.branch_fraction:.3f}"
+        return (
+            f"{self.__class__.__name__}("
+            f"{self.correlation!r}, "
+            f"D_in={Di_q.to('inch'):.4f~P}{extra})"
+        )
+
+    def to_dict(self):
+        d = {
+            "kind":        "fitting",
+            "name":        self.name,
+            "correlation": self.correlation,
+            "params_si":   dict(self.params_si),
+        }
+        if self.branch_fraction is not None:
+            d["branch_fraction"] = float(self.branch_fraction)
+        return d
+
+    @classmethod
+    def from_dict(cls, payload):
+        if payload.get("kind") != "fitting":
+            raise ValueError(
+                f"{cls.__name__}.from_dict: expected kind='fitting', "
+                f"got {payload.get('kind')!r}."
+            )
+        return cls(
+            payload["correlation"],
+            payload.get("params_si", {}),
+            branch_fraction=payload.get("branch_fraction"),
             name=payload.get("name"),
         )
