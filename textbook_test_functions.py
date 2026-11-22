@@ -453,7 +453,8 @@ def test_deNevers6_4():
 # correlations in fluids.fittings (which compute f_T from Colebrook for clean
 # steel, so they differ slightly from Crane's tabulated f_T); true radiused
 # bends use the repo's Bend class (Rennels correlation, Re-dependent); threaded
-# standard elbows use Valve(K=30*f_T) since Bend cannot represent them.
+# standard elbows use the generic Fitting class with the fluids Darby 3-K
+# correlation (Re-dependent; K ~ 30 f_T in fully turbulent flow).
 
 G_SI = 9.80665  # m/s^2
 
@@ -483,7 +484,7 @@ def _crane_4_6_system(fluid):
     #16 deg conical inlet, 30 deg conical outlet), and six 3" standard 90 deg threaded elbows.
     #Solved as a two-node network with fixed pressures at the tank bottom and the discharge.
     from network import Network
-    from incompressible import Line_Segment, Valve
+    from incompressible import Line_Segment, Valve, Fitting
     from fluids.fittings import ft_Crane
 
     ID = ureg.Quantity(3.068, "inch")
@@ -492,15 +493,15 @@ def _crane_4_6_system(fluid):
     fT = ft_Crane(D_si)
 
     K_ball = _crane_ball_valve_K(2.375, 3.068, 16.0, 30.0, fT)
-    K_elbow = 30.0 * fT
-    print(f'  f_T = {fT:.4f} (textbook 0.018), K ball valve = {K_ball:.3f} (textbook 0.58), '
-          f'K elbow = {K_elbow:.3f} (textbook 0.54)')
+    print(f'  f_T = {fT:.4f} (textbook 0.018), K ball valve = {K_ball:.3f} (textbook 0.58)')
 
+    elbows = [Fitting("Darby3K", {"Di": ID, "name": "Elbow, 90°, threaded, standard, (r/D = 1)"},
+                      name=f'threaded elbow {i+1}') for i in range(6)]
     components = [Valve(ID, K=0.5, name='entrance (sharp, flush)'),
                   Line_Segment(roughness=roughness, id_val=ID, length=ureg.Quantity(200, "ft"),
                                elevation_change=0.0, name='200 ft 3" pipe'),
                   Valve(ID, K=K_ball, name='reduced port ball valve')]
-    components += [Valve(ID, K=K_elbow, name=f'threaded elbow {i+1}') for i in range(6)]
+    components += elbows
     components.append(Valve(ID, K=1.0, name='exit'))
 
     P_atm = ureg.Quantity(14.696, "psi").to("Pa").magnitude
@@ -517,7 +518,8 @@ def _crane_4_6_system(fluid):
     Q = result["Q_ext_m3s"]["tank"]
     v = Q / (math.pi * D_si**2 / 4)
     Re = fluid.density_si * v * D_si / fluid.viscosity_si
-    print(f'  Re = {Re:.4g}')
+    K_elbow = elbows[0]._K_at(fluid, Q)
+    print(f'  Re = {Re:.4g}, K threaded elbow (Darby 3-K) = {K_elbow:.3f} (textbook 0.54, turbulent)')
     print(f'  v = {ureg.Quantity(v, "m/s").to("ft/s"):.3f~P}, Q = {ureg.Quantity(Q, "m^3/s").to("gal/min"):.1f~P}')
 
 def test_Crane_4_6():
@@ -532,7 +534,10 @@ def test_Crane_4_6():
 def test_Crane_4_7():
     #Crane TP-410 example 4-7 (page 4-4): S.A.E. 10 lube oil at 60 F flows through the system of example 4-6 at the
     #same 22 ft head. Find velocity and flow rate in gpm. Flow is laminar (Re ~ 1040), f = 64/Re for the pipe.
-    #Fitting K values are held at their turbulent values, as in the textbook.
+    #The textbook holds every fitting K at its turbulent value. Here the threaded elbows use the Darby 3-K correlation,
+    #whose laminar K1/Re term raises each elbow to K ~ 1.33 at Re ~ 1015 (vs 0.54), so the solved flow comes out
+    #~5% below the textbook (v ~ 4.88 ft/s, Q ~ 112 gpm). Holding the elbows at 30 f_T instead gives ~122 gpm.
+    #The entrance, exit and ball valve stay on fixed K, as in the textbook.
     from incompressible import Incompressible_Fluid
     oil = Incompressible_Fluid(density=ureg.Quantity(54.64, "lb/ft^3"), viscosity=ureg.Quantity(100, "cP"))
     _crane_4_6_system(oil)
