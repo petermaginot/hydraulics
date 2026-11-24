@@ -439,5 +439,3 @@ File for containing utility functions.
 -Add heat transfer calculation to pipe segments
 
 -Handling of flow choking due to pipe area, friction, or heat transfer on pipe segments is still rather clunky. Need to do a full review so it behaves better in the network solver.
-
--Surface the incompressible Valve/CheckValve cavitation check at the network level — thread `P_inlet` through `_component_signed_dP` so the ISA-75.01 three-regime gate fires automatically during a network solve (today it fires only on direct `dP(..., P_inlet=...)` / `dmdot(...)` calls). See R5 in [improvements.md](improvements.md).
