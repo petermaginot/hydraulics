@@ -196,11 +196,18 @@ class FlowState:
                 construction skips _build_phase_limits and the FlowState
                 carries None for all four (callers that don't need the
                 phase hint can skip the build cost).  Default True.
+
+    Attribute `choked` (bool, default False) is set by compressible_dA's
+    Mode 2 (dictate P2, solve mdot): True when it took the choked branch,
+    False when it found a subsonic root.  Mode 2 returns normally in both
+    cases, so this flag is the only way a caller of Orifice.dmdot_dT (or a
+    Valve / CheckValve with a minimum_diameter) can tell the two apart.
+    Callers that read it reset it first; see chain_mdot_for_outlet_P.
     """
 
     __slots__ = ("AS", "mdot", "A", "z",
                  "T_cricondentherm", "P_cricondenbar",
-                 "T_critical", "P_critical")
+                 "T_critical", "P_critical", "choked")
 
     def __init__(self, AS, mdot, A, z=0.0, *,
                  T_cricondentherm=None, P_cricondenbar=None,
@@ -210,6 +217,7 @@ class FlowState:
         self.mdot = float(mdot)
         self.A    = float(A)
         self.z    = float(z)
+        self.choked = False
         if (T_cricondentherm is None and P_cricondenbar is None
                 and T_critical is None and P_critical is None
                 and build_envelope):
@@ -2285,7 +2293,11 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
 class ChokedFlowError(RuntimeError):
     """Raised by compressible_K / compressible_changing_area_K when the
     requested mdot exceeds the real-gas choked mass flow at the fitting's
-    throat.
+    throat.  Also raised by compressible_dA Mode 2 (Orifice.dmdot_dT,
+    throated Valve / CheckValve) when P2 is so far below the choke that
+    the outlet would be supersonic: the flow is mdot_choked, and the
+    outlet fields hold the subsonic choked-recovery state at the
+    component's outlet area.
 
     Subclasses RuntimeError so existing solver-side handlers that catch
     RuntimeError (e.g. compressible_network.walk_edge) continue to treat
@@ -4330,6 +4342,194 @@ def _solve_mdot_for_outlet_P(
     return mdot_solution
 
 
+def chain_mdot_for_outlet_P(components, fs, P_in, T_in, A_in, z_in, P_out,
+                            mdot_guess=None, caller_name="chain",
+                            reservoir_inlet=False):
+    """Mass flow through a series chain of components, given the inlet
+    static state (P_in, T_in) at area A_in and the outlet pressure P_out.
+    Handles choking anywhere in the chain.
+
+    This is the shared "pressure-driven" solve behind the compressible
+    network's inverse-mode edges and the transient vessel model.  The
+    reference answer is the forward walk: anchor fs at (P_in, T_in, A_in),
+    walk every component's dP_dT at a trial mdot, and find the mdot whose
+    walked outlet pressure is P_out.  Two fast paths get there first:
+
+      1. One component: its own `dmdot_dT(fs, P2)`.  Orifice and throated
+         valves route through compressible_dA Mode 2, which returns the
+         choked mass flow normally (and sets fs.choked), or raises
+         ChokedFlowError when the choked outlet would be supersonic; plain
+         K fittings and Line_Segment raise ChokedFlowError carrying the
+         choke.
+      2. Several components: brentq on mdot (_solve_mdot_for_outlet_P)
+         over the forward walk.  Its upper bracket comes from a loose
+         ideal-gas bound, and it raises "failed to bracket" whenever P_out
+         is below the chain's choke-exit pressure.
+
+    When the fast path fails, the chain's choke is found directly: the
+    largest mdot the forward walk passes without raising (_fanno_choke_mdot,
+    bisection on feasibility).  If P_out is at or below the walked exit
+    pressure at that mdot, the chain is choked and that mdot is the
+    answer.  Otherwise [~0, mdot_choke] brackets the subsonic root, and
+    brentq is retried on that bracket.
+
+    reservoir_inlet: a component's dmdot_dT absorbs any inlet-area
+    mismatch once, at the *seed* mdot, and then treats that static state as
+    a fixed inlet.  That is exact when A_in is the component's own inlet
+    area (or at a converged network solution, where seed == answer), but
+    when the inlet is a reservoir (A_in >> component area, as in the
+    transient model) the answer then depends on the seed: a plain valve
+    from 20 bar to 15 bar returned 1.44-1.56 kg/s for different seeds,
+    against 1.29 kg/s from the forward walk.  With reservoir_inlet=True the
+    single-component answer is accepted only if a forward walk confirms it
+    (subsonic: walked outlet within 1e-5 of the driving drop of P_out;
+    choked: the walk passes 1 % below it, exits at or above P_out, and
+    fails just above it -- so a choked answer can be up to 1 % high).  Otherwise the forward-walk solve runs, seeded
+    with the fast answer.  A choked orifice passes the check (its choke is
+    computed from the stagnation state, which the area match preserves),
+    so the common blowdown case stays on the cheap path.
+
+    Args:
+        components : list of compressible component objects, in flow order
+                     (the caller substitutes reversed shadows for reverse
+                     flow).  Must not be empty: a bare connector has no
+                     resistance, so its mass flow is undetermined.
+        fs         : FlowState to drive.  Its AS and phase limits are
+                     reused; A, z, mdot are overwritten.
+        P_in, T_in : inlet static state [Pa, K].
+        A_in       : inlet flow area [m^2] (the upstream node / vessel).
+        z_in       : inlet elevation [m].
+        P_out      : outlet static pressure [Pa].
+        mdot_guess : optional seed [kg/s] (the previous solution).
+        caller_name: label for error messages.
+        reservoir_inlet : bool, see above.  Default False (network use).
+
+    Returns:
+        (mdot, choked) -- mdot [kg/s] > 0, choked a bool.  fs is left at
+        the chain outlet state for that mdot.  When choked, that is the
+        walked exit state at (or, after a reservoir check, just below) the
+        choke: pressure >= P_out, the jet expands the rest of the way
+        outside the chain; or, for a single component whose own dmdot_dT
+        already expanded it, P_out.
+
+    Raises:
+        NoForwardFlowError : P_out is at or above the zero-flow outlet
+                             pressure (elevation head included).
+        RuntimeError / ValueError : the chain cannot be solved at all.
+    """
+    from scipy.optimize import brentq
+
+    if not components:
+        raise ValueError(
+            f"{caller_name}: chain_mdot_for_outlet_P needs at least one "
+            f"component; a bare connector has no resistance, so its mass "
+            f"flow is undetermined."
+        )
+
+    def anchor(mdot_t):
+        _safe_flowstate_update_PT(fs, P_in, T_in)
+        fs.A, fs.z, fs.mdot, fs.choked = A_in, z_in, mdot_t, False
+
+    def forward_at_mdot(mdot_t):
+        anchor(mdot_t)
+        for c in components:
+            c.dP_dT(fs)
+
+    def walk_ok(mdot_t):
+        try:
+            forward_at_mdot(mdot_t)
+            return True
+        except (RuntimeError, ValueError):
+            return False
+
+    def confirmed(mdot_t, choked):
+        """Forward-walk check of a single-component answer (see
+        reservoir_inlet).  Leaves fs at the walked outlet when True."""
+        if choked:
+            # Above: the walk must fail just past the choke.  Below: it must
+            # pass 1 % under it -- not closer, because the isentropic area-
+            # change kernel cannot integrate within ~0.1 % of a sonic throat
+            # (seen on N2 at 46 bar / 213 K: no subsonic root at A/A* =
+            # 0.9997).  So a choked answer up to 1 % too high is accepted.
+            if walk_ok(mdot_t * (1.0 + 1.0e-4)):
+                return False            # the walk passes above the "choke"
+            return walk_ok(mdot_t * (1.0 - 1.0e-2)) and fs.P >= P_out
+        return (walk_ok(mdot_t)
+                and abs(fs.P - P_out) <= 1.0e-5 * (P_in - P_out))
+
+    anchor(1.0)
+    A_min = min(c.inlet_area_si for c in components)
+    mdot_bound = _subsonic_mdot_bound(fs, A_min)
+    mdot_nozzle = 2.0 * _ideal_gas_G_max(fs.AS) * A_min   # surely infeasible
+    seed = mdot_guess if (mdot_guess and mdot_guess > 0.0) else 1.0e-3 * mdot_bound
+    anchor(seed)
+
+    first_failure = None
+
+    # ---- Fast path 1: one component's own inverse --------------------------
+    if len(components) == 1:
+        try:
+            components[0].dmdot_dT(fs, P2=P_out)
+            mdot_fast, choked_fast = fs.mdot, bool(fs.choked)
+        except NoForwardFlowError:
+            raise
+        except ChokedFlowError as exc:
+            _safe_flowstate_update_PT(fs, exc.P_outlet, exc.T_outlet)
+            fs.mdot = exc.mdot_choked
+            mdot_fast, choked_fast = exc.mdot_choked, True
+        except (RuntimeError, ValueError) as exc:
+            mdot_fast, first_failure = None, exc
+        if mdot_fast is not None:
+            if not reservoir_inlet:
+                return mdot_fast, choked_fast
+            if confirmed(mdot_fast, choked_fast):
+                return mdot_fast, choked_fast
+            seed = mdot_fast            # close; seed the forward walk with it
+
+    # ---- Fast path 2: brentq over the forward walk -------------------------
+    try:
+        mdot = _solve_mdot_for_outlet_P(
+            fs, P_out,
+            forward_at_mdot=forward_at_mdot,
+            mdot_choked=mdot_bound,
+            mdot_guess=max(seed, 1.0e-3 * mdot_bound),
+            xtol_factor=1.0e-8,
+            rtol=1.0e-9,
+            caller_name=caller_name,
+        )
+        return mdot, False
+    except NoForwardFlowError:
+        raise
+    except (RuntimeError, ValueError) as exc:   # ChokedFlowError included
+        first_failure = first_failure or exc
+
+    # ---- Choke fallback ---------------------------------------------------
+    try:
+        mdot_choke, P_exit_choke = _fanno_choke_mdot(
+            forward_at_mdot, fs,
+            mdot_seed=min(seed, 0.1 * mdot_nozzle),
+            mdot_infeasible=mdot_nozzle,
+        )[:2]
+    except _NoChokeBracketError:
+        raise first_failure
+    if P_out <= P_exit_choke:
+        return mdot_choke, True   # fs is at the choke exit state
+
+    # Subsonic after all: the choke bounds the root from above.
+    mdot_lo = 1.0e-9 * mdot_choke
+
+    def residual(mdot_t):
+        forward_at_mdot(mdot_t)
+        return fs.P - P_out
+
+    if residual(mdot_lo) <= 0.0:
+        raise NoForwardFlowError(fs.P, P_out, caller_name)
+    mdot = brentq(residual, mdot_lo, mdot_choke,
+                  xtol=max(1.0e-8 * mdot_choke, 1.0e-12), rtol=1.0e-9)
+    residual(mdot)
+    return mdot, False
+
+
 def compressible_dA(fs, A_throat, K = 0.0, A2 = None, P2 = None):
     """
     Models a compressible fitting/component with a constriction (valve, orifice). 
@@ -4462,21 +4662,37 @@ def compressible_dA(fs, A_throat, K = 0.0, A2 = None, P2 = None):
 
     def _take_choked_branch(fs_at_recovery):
         """Adiabatically expand from the choked-recovery state to P2 and
-        enforce the supersonic-outlet guard.  fs is mutated in place."""
+        enforce the supersonic-outlet guard.  fs is mutated in place.
+
+        Past the guard (P2 below the free-expansion limit -- e.g. an
+        orifice venting a high-pressure vessel to atmosphere) the outlet
+        state at A2 would need a shock this function does not model, but
+        the mass flow is still the choke.  So the guard raises
+        ChokedFlowError with fs re-anchored at the choked-recovery state:
+        callers that only need mdot (the network's inverse edges, the
+        transient vessel model) clamp to exc.mdot_choked; everything else
+        sees a RuntimeError subclass, as before.
+        """
+        P_rec, T_rec = fs_at_recovery.P, fs_at_recovery.T
         adiabatic_expansion_solver(fs=fs_at_recovery, P2=P2)
         try:
             a_out = fs_at_recovery.AS.speed_sound()
         except (ValueError, RuntimeError):
             a_out = 0.0
         if a_out > 0.0 and fs_at_recovery.v / a_out > 1.0 + _MA_SONIC_TOL:
-            raise RuntimeError(
-                f"compressible_dA: choked-branch adiabatic expansion to "
-                f"P2={P2:.4g} Pa produced a supersonic outlet "
-                f"(Ma_out={fs_at_recovery.v / a_out:.4f}) at A2={A2:.4g} m^2. "
+            Ma_out = fs_at_recovery.v / a_out
+            _safe_flowstate_update_PT(fs_at_recovery, P_rec, T_rec)
+            exc = ChokedFlowError(mdot_choked, P_choke, T_choke, rho_choke,
+                                  P_rec, T_rec)
+            exc.args = (
+                f"compressible_dA: choked (mdot={mdot_choked:.4g} kg/s); "
+                f"adiabatic expansion to P2={P2:.4g} Pa would give a "
+                f"supersonic outlet (Ma_out={Ma_out:.4f}) at A2={A2:.4g} m^2. "
                 f"P2 is below the post-throat free-expansion limit at this "
-                f"geometry; the result would require a shock or additional "
-                f"dissipation that this function does not model."
+                f"geometry; the outlet state would require a shock or "
+                f"additional dissipation that this function does not model.",
             )
+            raise exc
 
     if P2 < P2_choked:
         # ---- Choked branch: mdot is fixed at mdot_choked. The downstream
@@ -4485,7 +4701,9 @@ def compressible_dA(fs, A_throat, K = 0.0, A2 = None, P2 = None):
         # state, so adiabatic_expansion_solver's snapshot of fs.h_stagnation
         # equals the inlet stagnation enthalpy (the entire path is adiabatic).
         _take_choked_branch(fs)
+        fs.choked = True
         return
+    fs.choked = False
 
     # ---- Non-choked branch: iterate mdot until the two-stage march reaches
     # P2. K = 0 + non-choked is physically degenerate (no loss => P2 == P1
@@ -4545,6 +4763,7 @@ def compressible_dA(fs, A_throat, K = 0.0, A2 = None, P2 = None):
         fs.A    = A_throat
         compressible_changing_area_K(fs=fs, A_out=A2, e_loss=e_loss_chk)
         _take_choked_branch(fs)
+        fs.choked = True
         _warnings.warn(
             f"compressible_dA: outlet pressure P2={P2:.4g} Pa is within "
             f"the near-choke numerical band above P2_choked="

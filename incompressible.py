@@ -513,8 +513,11 @@ class Bend(Base_Bend):
                     'Rennels'.
     """
 
-    def dP(self, fluid, flow_rate):
+    def dP(self, fluid, flow_rate, P_inlet=None):
         """Permanent pressure loss through the bend [Pa].
+
+        P_inlet is accepted but unused (no cavitation check on a bend); it
+        is kept so every fitting's dP() can be called the same way.
 
         Uses the fluids.fittings.bend_rounded() K-factor correlation (method
         and wall roughness taken from the instance), which accounts for bend
@@ -1127,8 +1130,11 @@ class Contraction_Expansion(Base_Contraction_Expansion):
         Di_DS : pint Quantity or float (m if float).  Downstream inner diameter.
     """
 
-    def dP(self, fluid, flow_rate):
+    def dP(self, fluid, flow_rate, P_inlet=None):
         """Total static pressure change through the contraction/expansion [Pa].
+
+        P_inlet is accepted but unused; it is kept so every fitting's dP()
+        can be called the same way.
 
         Two contributions are summed:
 
@@ -1256,10 +1262,13 @@ class Fitting(Base_Fitting):
         v_in = Q / self.inlet_area_si
         return self.K_inlet(Re, dyn_head_in=0.5 * rho * v_in ** 2)
 
-    def dP(self, fluid, flow_rate):
+    def dP(self, fluid, flow_rate, P_inlet=None):
         """Static pressure change through the fitting [Pa].
 
             dP = 0.5*rho*(v_in^2 - v_out^2) - K_in * 0.5*rho*v_in^2
+
+        P_inlet is accepted but unused; it is kept so every fitting's dP()
+        can be called the same way.
 
         Args:
             fluid     : Incompressible_Fluid instance.

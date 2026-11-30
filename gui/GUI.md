@@ -118,8 +118,9 @@ A P&ID-style canvas driven by `NodeGraphQt`. Six node families plus connecting e
 - **`FittingNode`** — inline bend or sudden contraction/expansion.
 - **`ValveNode`** — inline valve (globe / gate / plug / ball / butterfly), K-factor computed from Crane correlations at solve time.
 - **`CheckValveNode`** — inline check valve (swing / lift / tilting-disk / angle-stop / globe-stop), again K from Crane. Seals perfectly on reverse flow: the network solvers pin a check-valved edge to exactly zero reverse flow (complementarity residual — see [network.md](network.md) § "Reverse-flow handling").
+- **`KFittingNode`** (toolbar **+ K-Fitting**) — inline generic `Fitting` whose K comes from any correlation in the [fitting_correlations.py](fitting_correlations.py) registry: Crane valves, rounded/miter bends, sharp and conical area changes, Crane tee legs, Hooper 2-K, Darby 3-K. Tees are modelled as one K-Fitting per leg next to a Junction (nodes are lossless), each with the same assumed branch fraction — see [README.md](README.md) § `Base_Fitting`.
 
-The four inline node types each carry the same set of result widgets, stacked top-to-bottom: a primary readout (`dP` for incompressible, outlet `P` for compressible — the field is reused rather than renamed to keep serialized graphs portable), `T` (compressible only), and signed flow.
+All inline node types carry the same set of result widgets, stacked top-to-bottom: a primary readout (`dP` for incompressible, outlet `P` for compressible — the field is reused rather than renamed to keep serialized graphs portable), `T` (compressible only), and signed flow.
 
 A "pipe" in the underlying `Network` solver is **not** one canvas node — it's the chain of inline nodes (pipe / fitting / valve / check-valve) found by walking from a boundary node's output through inline nodes until another boundary node is reached. The chain's component instances become the `components=[...]` list on a single solver `Edge`. This means a long manifold-to-manifold run with multiple discrete blocks appears on the canvas as several visible nodes but resolves to one solver edge. Per-block results are recovered via `result.component(seg)` for the incompressible solver, or — for the compressible solver — by indexing `result["component_outlet_PT"][edge_name][pos]`, where `pos` is the inline node's 0-based position within its edge's chain (tracked by the screen in `self._inline_chain_pos`).
 
@@ -152,6 +153,20 @@ A `QStackedWidget` with one page per node family, automatically swapped via `nod
 - **Junction editor** — elevation and an optional **Diameter** field. Elevation is consistency-checked at solve time against the accumulated `net_elevation_change_m` of each connected edge's line segments (see "Solving" below); a mismatch surfaces as a warning. Diameter follows the same default-from-connected-component rule as Source/Sink; specify it explicitly when the junction joins pipes of different diameters and you want the junction's solved (P, T) to be the static state at a chosen reference area.
 - **Pipe Segment editor** — same shape as the point-to-point Segment screen's Manual tab (ID/OD/WT/length/dz/roughness). Below the geometry fields, **Max step** and **Elev. tol.** control profile thinning (enabled only when the **Downsample profile** checkbox is checked). The bottom two rows of the editor are: `[Load CSV...]  [□ Downsample profile]` and `[Apply]  [Switch to manual]`. **Load CSV...** switches the pipe into CSV mode (manual geometry fields go read-only, showing CSV-derived summaries); **Switch to manual** reverts. The downsample settings round-trip through Save / Load so the in-memory profile matches what the user originally configured.
 - **Fitting / Valve / Check Valve editors** — type-specific geometry (ID, angle, R/D, D1/D2, etc.) feeding the corresponding `fluids.fittings.K_*_Crane` correlation at solve time.
+- **K-Fitting editor** — `KCorrelationEditor` ([gui/widgets/fitting_editors.py](gui/widgets/fitting_editors.py)). A grouped correlation dropdown, plus an input form **generated from the registry**, so a newly registered correlation appears with no GUI change:
+  - Lengths get a unit dropdown.
+  - `method` becomes a dropdown of the registered methods.
+  - `name` for Hooper/Darby becomes a dropdown of the fluids table entries.
+  - Other parameters are typed from the fluids signature annotations.
+  - Optional fields left blank fall back to the fluids defaults.
+  - A **Branch fraction** row appears only for tee legs.
+
+  Values typed for a parameter survive switching correlations (Gate → Ball keeps D1/D2). The spec dict keeps the user's units and is what `gui_extras` saves:
+  `{"type": "k_fitting", "correlation": ..., "params": {name: {"str", "unit"}}, "branch_fraction_str": ...}`.
+
+  `build_k_fitting_from_spec()` turns it into a `Fitting`. Blank required fields, unparseable numbers, and inputs the correlation itself rejects all raise a `ValueError` that names the field.
+
+  The same widget is the **"Correlation library (K-Fitting)"** category on both point-to-point single-fitting calculators ([gui/screens/single_fitting.py](gui/screens/single_fitting.py)), which add a `K (inlet-referenced)` line to their results.
 
 ### Solving
 
@@ -165,7 +180,7 @@ The Solve button:
 
 The whole build + solve sequence runs inside `warnings.catch_warnings(record=True)`; any `UserWarning` emitted by the solver (e.g. `Network._validate_edge_elevations` flagging an edge whose endpoint-node Δz disagrees with the sum of `component.net_elevation_change_m` on its line segments) is collected and surfaced after the result renders via `dialogs.warning("Solve warnings", …)` — so messages that would otherwise vanish into stderr land in front of the user.
 
-Component classes are also class-attribute overrides (`LINE_SEGMENT_CLS`, `BEND_CLS`, `VALVE_CLS`, `CHECKVALVE_CLS`, `CONTRACTION_EXP_CLS`, `NETWORK_CLS`), so the compressible subclass swaps in `compressible_flow.*` and `Compressible_Network` without touching the editor stack, chain walker, or canvas plumbing.
+Component classes are also class-attribute overrides (`LINE_SEGMENT_CLS`, `BEND_CLS`, `VALVE_CLS`, `CHECKVALVE_CLS`, `CONTRACTION_EXP_CLS`, `ORIFICE_CLS`, `FITTING_CLS`, `NETWORK_CLS`), so the compressible subclass swaps in `compressible_flow.*` and `Compressible_Network` without touching the editor stack, chain walker, or canvas plumbing.
 
 ### Rendering results
 
@@ -183,6 +198,14 @@ Each inline editor page (Pipe / Fitting / Valve / Check Valve) carries a **"Show
 - **Pipe** — mass flow, inlet/outlet P, dP, inlet/outlet velocity (plus inlet/outlet T for compressible). A **"Plot profile…"** button on the dialog opens a non-modal `PipeProfileWindow` showing P vs distance; for compressible a secondary right-hand axis carries the T trace, with its own unit selector — same layout as the point-to-point Results screen.
 - **Valve / Check Valve** — K-factor, mass flow, dP, and velocity through the **smallest** characteristic diameter (seat bore `D1` for reducer types, single pipe `D` for butterfly / swing / tilting-disk). Compressible adds inlet/outlet P + T rows.
 - **Fitting** — mass flow, dP, velocity. Bend reports velocity at the pipe ID; sudden contraction/expansion reports velocity at `min(Di_US, Di_DS)` (the point of maximum velocity).
+- **K-Fitting** — the correlation and the **K applied at the solved flow**. K is referenced to the inlet velocity head, with Reynolds number from the inlet viscosity. Further rows:
+  - the correlation's own K when it is quoted on a different velocity head (tees, area changes), or "clamped" with the raw value when a negative tee K was set to 0;
+  - Reynolds number, for Re-dependent correlations;
+  - the assumed branch fraction, for tee legs;
+  - flow, dP, and inlet velocity (plus outlet velocity across an area change);
+  - inlet/outlet P and T, compressible only.
+
+  Under reverse flow the rows describe the reversed counterpart the solver actually used (e.g. a contraction run backwards is reported as an expansion).
 
 For the incompressible case all rows come from `result.component(comp)` — `pressure_profile()` already supplies per-point `v_ms` so the profile window consumes it directly. For the compressible case, inlet/outlet (P, T) come from `_inline_inlet_outlet_PT()`, which reads `result["component_outlet_PT"]` and walks one step back in flow direction (handling reverse flow); inlet density for velocity comes from a save / restore around `AS.update(PT_INPUTS, P, T)`. The compressible pipe profile is generated lazily on **Plot profile…** click by re-anchoring the AS to the inlet (P, T), building a fresh `FlowState(AS, mdot, A=seg.inlet_area_si, z=0)`, and running `compressible_flow.Line_Segment.dP_dT(fs)` — the returned `(distance, P, T, v)` tuples feed `PipeProfileWindow` directly.
 
@@ -210,7 +233,7 @@ Three dropdowns — Pressure, Flow (mass / molar / standard-volume), and Tempera
 
 `CompressibleNetworkScreen` subclasses `NetworkScreen` and overrides the regime-specific knobs:
 
-- **Component classes** — `LINE_SEGMENT_CLS`, `BEND_CLS`, `VALVE_CLS`, `CHECKVALVE_CLS`, `CONTRACTION_EXP_CLS` all swap to their `compressible_flow.*` equivalents; `NETWORK_CLS` swaps to `Compressible_Network`. Because the base class's `_build_*_component` helpers reach for these via `self`, the editor stack, chain walker, and canvas rendering are entirely inherited.
+- **Component classes** — `LINE_SEGMENT_CLS`, `BEND_CLS`, `VALVE_CLS`, `CHECKVALVE_CLS`, `CONTRACTION_EXP_CLS`, `ORIFICE_CLS`, `FITTING_CLS` all swap to their `compressible_flow.*` equivalents; `NETWORK_CLS` swaps to `Compressible_Network`. Because the base class's `_build_*_component` helpers reach for these via `self`, the editor stack, chain walker, and canvas rendering are entirely inherited.
 - **Fluid panel** — replaced with a read-only label summarising the composition / EOS / mode that `CompressibleCompositionScreen` stashed on `AppState.fluid`. The Composition screen runs first in the start-screen routing for this regime.
 - **Source/Sink editor** — adds a `T` row (the required-on-every-Source/Sink rule lives in `_extra_kwargs_for_boundary`).
 - **Display units** — the Pressure / Flow / Temperature combos live on the Composition screen (see below), not in the network side panel. `main.py` assigns those combo widgets to `d_pressure`, `d_flow`, and `d_temperature` on this screen after both screens are constructed, and connects their `currentTextChanged` signals to `_rerender_with_current_units`. The side panel's display-units group box is replaced with a hidden zero-height placeholder.

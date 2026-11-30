@@ -44,6 +44,7 @@ class CompressibleSingleFittingScreen(SingleFittingScreen):
     CHECKVALVE_CLS      = compressible_flow.CheckValve
     ORIFICE_CLS         = compressible_flow.Orifice
     CONTRACTION_EXP_CLS = compressible_flow.Contraction_Expansion
+    FITTING_CLS         = compressible_flow.Fitting
 
     # Compressible networks don't allow actual-volumetric units; same
     # restriction applies to a single compressible fitting (density varies).
@@ -132,6 +133,9 @@ class CompressibleSingleFittingScreen(SingleFittingScreen):
         # Anchor AS to inlet.
         AS.update(CP.PT_INPUTS, P_inlet_Pa, T_inlet_K)
         T_cric, P_bar, T_c, P_c = _build_phase_limits(AS)
+        # Inlet viscosity for the K-Fitting result line (read before the
+        # solve mutates AS to the outlet state).
+        mu_in = cf._viscosity_or_LGE(AS, T_inlet_K, AS.rhomass())
 
         inlet_area = fitting.inlet_area_si
 
@@ -216,6 +220,12 @@ class CompressibleSingleFittingScreen(SingleFittingScreen):
                     )
                     if throat:
                         result_lines += self._format_throat_compressible(throat)
+                    mdot_kgs = mdot
+
+                if kind == "k_fitting":
+                    result_lines.append(
+                        self._k_fitting_line(fitting, mdot_kgs, mu_in)
+                    )
 
             except ChokedFlowError as choke:
                 warn_lines.append(

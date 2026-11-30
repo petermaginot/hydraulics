@@ -43,12 +43,14 @@ from compressible_network import Compressible_Network
 from component_classes import ureg
 from gui import units as U
 from gui.screens.network import (
+    INLINE_TYPES,
     NetworkScreen,
     _fmt_pressure,
     _fmt_pressure_signed,
     _fmt_temperature,
     _fmt_velocity_at_D,
     _fmt_velocity,
+    _k_fitting_rows,
 )
 from gui.screens.segment import _LabeledField
 
@@ -68,6 +70,7 @@ class CompressibleNetworkScreen(NetworkScreen):
     CHECKVALVE_CLS       = compressible_flow.CheckValve
     CONTRACTION_EXP_CLS  = compressible_flow.Contraction_Expansion
     ORIFICE_CLS          = compressible_flow.Orifice
+    FITTING_CLS          = compressible_flow.Fitting
     NETWORK_CLS          = Compressible_Network
     DISPLAY_FLOW_UNITS   = [
         # Compressible network results are reported in mass [kg/s];
@@ -269,7 +272,7 @@ class CompressibleNetworkScreen(NetworkScreen):
                                  self._format_pressure(P_Pa, P_unit))
                 self._set_widget(node, "T_result",
                                  self._format_temperature(T_K, T_unit))
-            elif t in ("pipe", "fitting", "valve", "check_valve"):
+            elif t in INLINE_TYPES:
                 edge_name = self._pipe_edge_names.get(node.id)
                 pos       = self._inline_chain_pos.get(node.id)
                 mass      = mdot_dict.get(edge_name) if edge_name else None
@@ -601,6 +604,41 @@ class CompressibleNetworkScreen(NetworkScreen):
             ("Velocity:",  _fmt_velocity_at_D(v, D)),
         ]
         return rows
+
+    def _k_fitting_details(self, node):
+        P_in, T_in, P_out, T_out, mdot = self._inline_inlet_outlet_PT(node)
+        comp = self._pipe_components[node.id]
+        rho_in, mu_in = self._density_and_viscosity_at(P_in, T_in)
+        active, rows = _k_fitting_rows(comp, mdot, mu_in)
+        v_in = abs(mdot) / (rho_in * active.inlet_area_si)
+
+        P_unit = self.d_pressure.currentText()
+        T_unit = self.d_temperature.currentText()
+        Q_unit = self.d_flow.currentText()
+        rows += [
+            ("Flow:", f"{self._convert_mass_flow(abs(mdot), Q_unit):+.4g} {Q_unit}"),
+            ("Inlet P:",    _fmt_pressure(P_in,  P_unit)),
+            ("Outlet P:",   _fmt_pressure(P_out, P_unit)),
+            ("dP:",         _fmt_pressure_signed(P_out - P_in, P_unit)),
+            ("Inlet T:",    _fmt_temperature(T_in,  T_unit)),
+            ("Outlet T:",   _fmt_temperature(T_out, T_unit)),
+            ("Inlet vel.:", _fmt_velocity_at_D(v_in, active.Di_si)),
+        ]
+        return rows
+
+    def _density_and_viscosity_at(self, P_Pa, T_K):
+        """Snapshot (density, viscosity) at (P, T) without leaving AS
+        perturbed.  Viscosity falls back to Lee-Gonzalez-Eakin for EOS
+        backends that don't supply it (as the solver does)."""
+        AS = self.state.fluid
+        P_save, T_save = AS.p(), AS.T()
+        try:
+            AS.update(CP.PT_INPUTS, P_Pa, T_K)
+            rho = AS.rhomass()
+            mu  = compressible_flow._viscosity_or_LGE(AS, T_K, rho)
+            return rho, mu
+        finally:
+            AS.update(CP.PT_INPUTS, P_save, T_save)
 
     def _convert_mass_flow(self, mass_kgs, unit):
         """Convert a mass flow [kg/s] to the chosen display unit.

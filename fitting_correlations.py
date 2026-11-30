@@ -287,11 +287,13 @@ for _name, _desc in (
 register_correlation("bend_rounded", KCorrelation(
     func=ff.bend_rounded, D_in="Di", D_out="Di", D_ref="Di",
     lengths=("Di", "rc", "roughness", "L_unimpeded"), Re_D="Di",
+    methods=("Rennels", "Crane", "Crane standard", "Miller", "Ito", "Swamee"),
     description="Rounded bend; angle [deg], bend_diameters or rc",
 ))
 register_correlation("bend_miter", KCorrelation(
     func=ff.bend_miter, D_in="Di", D_out="Di", D_ref="Di",
     lengths=("Di", "roughness", "L_unimpeded"), Re_D="Di",
+    methods=("Rennels", "Crane", "Miller", "Blevins"),
     description="Single-joint miter bend; angle [deg]",
 ))
 

@@ -1,6 +1,8 @@
 """Network screen: P&ID-style canvas.
 
-The canvas carries three node types, plus zero-info connector edges:
+The canvas carries the node types below, plus inline FittingNode /
+ValveNode / CheckValveNode / KFittingNode blocks that chain into an edge
+the same way PipeSegmentNodes do (see gui/GUI.md):
 
   SourceSinkNode : boundary node carrying a P or Q_ext spec (mutually
                    exclusive); multi-in / multi-out ports.
@@ -68,11 +70,14 @@ from gui.widgets.fitting_editors import (
     FittingPropertiesEditor,
     ValvePropertiesEditor,
     CheckValvePropertiesEditor,
+    KCorrelationEditor,
+    build_k_fitting_from_spec,
+    k_correlation_label,
 )
 import fluids.fittings
 from incompressible import (
     Incompressible_Fluid, Line_Segment, Bend, Contraction_Expansion, Valve,
-    CheckValve, Orifice,
+    CheckValve, Orifice, Fitting,
 )
 from network import Network
 
@@ -84,6 +89,11 @@ PIPE_SEGMENT_TYPE_ID = "pipe.PipeSegmentNode"
 FITTING_NODE_TYPE_ID     = "pipe.FittingNode"
 VALVE_NODE_TYPE_ID       = "pipe.ValveNode"
 CHECKVALVE_NODE_TYPE_ID  = "pipe.CheckValveNode"
+K_FITTING_NODE_TYPE_ID   = "pipe.KFittingNode"
+
+# node_specs "type" values of the inline (single in / single out) node
+# families -- the ones chained into a solver Edge's component list.
+INLINE_TYPES = ("pipe", "fitting", "valve", "check_valve", "k_fitting")
 
 # Pint dimensionalities used to dispatch flow display units to either the
 # mass-flow source (mdot_kgs) or the volumetric-flow source (Q_m3s).
@@ -260,6 +270,29 @@ class CheckValveNode(BaseNode):
         self.add_text_input("Q_result", label="", text="")
 
 
+class KFittingNode(BaseNode):
+    """Inline generic fitting whose K comes from any correlation in the
+    fitting_correlations registry (Crane valves, bends, conical area
+    changes, tee legs, Hooper 2-K, Darby 3-K, ...).
+
+    Single in + single out.  Stored parameters feed a Fitting built at
+    solve time.  Result widget set matches PipeSegmentNode.
+    """
+    __identifier__ = "pipe"
+    NODE_NAME = "K-Fitting"
+
+    def __init__(self):
+        super().__init__(qgraphics_item=_LightTitleNodeItem)
+        self.add_input("in",   multi_input=False)
+        self.add_output("out", multi_output=False)
+        self.add_text_input(
+            "dP_result", label="", text="",
+            placeholder_text="(solve to see)",
+        )
+        self.add_text_input("T_result", label="", text="")
+        self.add_text_input("Q_result", label="", text="")
+
+
 # ---------------------------------------------------------------------------
 # NetworkScreen
 # ---------------------------------------------------------------------------
@@ -277,6 +310,7 @@ class NetworkScreen(QWidget):
     CHECKVALVE_CLS       = CheckValve
     CONTRACTION_EXP_CLS  = Contraction_Expansion
     ORIFICE_CLS          = Orifice
+    FITTING_CLS          = Fitting
     NETWORK_CLS          = Network
     DISPLAY_FLOW_UNITS   = U.FLOW_RATE_INCOMPRESSIBLE
     DISPLAY_FLOW_DEFAULT = "BBL/D"
@@ -330,6 +364,7 @@ class NetworkScreen(QWidget):
         self.graph.register_node(FittingNode)
         self.graph.register_node(ValveNode)
         self.graph.register_node(CheckValveNode)
+        self.graph.register_node(KFittingNode)
         self.graph.node_selected.connect(self._on_node_selected)
         self.graph.nodes_deleted.connect(self._on_nodes_deleted)
         # Restyle every node box (white fill, black text, larger font) as it's
@@ -356,6 +391,12 @@ class NetworkScreen(QWidget):
         add_valve_btn.clicked.connect(self._add_valve)
         add_cv_btn    = QPushButton("+ Check Valve")
         add_cv_btn.clicked.connect(self._add_check_valve)
+        add_kfit_btn  = QPushButton("+ K-Fitting")
+        add_kfit_btn.setToolTip(
+            "Generic fitting from the K-correlation library: Crane valves, "
+            "bends, conical reducers, tee legs, Hooper 2-K, Darby 3-K."
+        )
+        add_kfit_btn.clicked.connect(self._add_k_fitting)
         del_btn       = QPushButton("- Delete selected")
         del_btn.clicked.connect(self._delete_selected)
         save_btn      = QPushButton("Save...")
@@ -378,6 +419,7 @@ class NetworkScreen(QWidget):
         toolbar.addWidget(add_fit_btn)
         toolbar.addWidget(add_valve_btn)
         toolbar.addWidget(add_cv_btn)
+        toolbar.addWidget(add_kfit_btn)
         toolbar.addWidget(del_btn)
         toolbar.addStretch()
         toolbar.addWidget(save_btn)
@@ -504,6 +546,22 @@ class NetworkScreen(QWidget):
             "D2_str":          "4.026",  "D2_unit": "inch",
         }
 
+    @staticmethod
+    def _default_k_fitting_fields():
+        # Only the correlation is fixed here; KCorrelationEditor fills the
+        # parameter defaults the first time the node is shown, and
+        # build_k_fitting_from_spec reports anything still missing.
+        return {
+            "type":                "k_fitting",
+            "correlation":         KCorrelationEditor.DEFAULT_CORRELATION,
+            "params": {
+                "D1":    {"str": "4.026", "unit": "inch"},
+                "D2":    {"str": "4.026", "unit": "inch"},
+                "angle": {"str": "0"},
+            },
+            "branch_fraction_str": "0.5",
+        }
+
     # ------------------------------------------------------------------
     # Side-panel builders
     # ------------------------------------------------------------------
@@ -524,8 +582,8 @@ class NetworkScreen(QWidget):
         self.fluid_box.setLayout(form)
 
     def _build_editor_stack(self):
-        """Selection-aware editor.  Four pages keyed by node type, swapped
-        via QStackedWidget when a node is selected.
+        """Selection-aware editor.  One page per node type, swapped via
+        QStackedWidget when a node is selected.
         """
         self.editor_stack = QStackedWidget()
         self._build_empty_editor()        # index 0
@@ -535,6 +593,7 @@ class NetworkScreen(QWidget):
         self._build_fitting_editor()       # index 4
         self._build_valve_editor()         # index 5
         self._build_check_valve_editor()   # index 6
+        self._build_k_fitting_editor()     # index 7
 
         self.editor_box = QGroupBox("Selected node")
         v = QVBoxLayout(self.editor_box)
@@ -771,6 +830,28 @@ class NetworkScreen(QWidget):
         v.addStretch()
         self.editor_stack.addWidget(page)
 
+    def _build_k_fitting_editor(self):
+        self.kfit_name   = QLineEdit()
+        self.kfit_editor = KCorrelationEditor()
+
+        self.kfit_apply = QPushButton("Apply")
+        self.kfit_apply.clicked.connect(self._apply_k_fitting_edits)
+        self.kfit_details_btn = QPushButton("Show solved details...")
+        self.kfit_details_btn.clicked.connect(self._show_current_node_details)
+        self.kfit_details_btn.setVisible(False)
+
+        top_form = QFormLayout()
+        top_form.addRow("Name:", self.kfit_name)
+
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.addLayout(top_form)
+        v.addWidget(self.kfit_editor)
+        v.addWidget(self.kfit_apply)
+        v.addWidget(self.kfit_details_btn)
+        v.addStretch()
+        self.editor_stack.addWidget(page)
+
     def _build_display_units_box(self):
         """Pressure + flow unit combos that re-render the last solve
         without re-running it (mirrors the point-to-point Results screen).
@@ -841,6 +922,10 @@ class NetworkScreen(QWidget):
     def _add_check_valve(self):
         n = self.graph.create_node(CHECKVALVE_NODE_TYPE_ID)
         self.node_specs[n.id] = self._default_check_valve_fields()
+
+    def _add_k_fitting(self):
+        n = self.graph.create_node(K_FITTING_NODE_TYPE_ID)
+        self.node_specs[n.id] = self._default_k_fitting_fields()
 
     def _apply_node_style(self, node):
         """Restyle a freshly-created canvas node: white fill, black text, and
@@ -981,6 +1066,11 @@ class NetworkScreen(QWidget):
             self.editor_box.setTitle(f"Selected node: {n.name()}  [Check Valve]")
             self.cv_name.setText(n.name())
             self.cv_editor.set_spec(spec)
+        elif t == "k_fitting":
+            self.editor_stack.setCurrentIndex(7)
+            self.editor_box.setTitle(f"Selected node: {n.name()}  [K-Fitting]")
+            self.kfit_name.setText(n.name())
+            self.kfit_editor.set_spec(spec)
         else:
             self.editor_stack.setCurrentIndex(0)
         self._refresh_details_button_visibility()
@@ -1159,6 +1249,16 @@ class NetworkScreen(QWidget):
             n.set_name(new_name)
         self.node_specs[n.id] = {"type": "check_valve", **self.cv_editor.get_spec()}
         self.editor_box.setTitle(f"Selected node: {n.name()}  [Check Valve]")
+
+    def _apply_k_fitting_edits(self):
+        n = self._cur_node
+        if n is None or self.node_specs.get(n.id, {}).get("type") != "k_fitting":
+            return
+        new_name = self.kfit_name.text().strip()
+        if new_name and new_name != n.name():
+            n.set_name(new_name)
+        self.node_specs[n.id] = {"type": "k_fitting", **self.kfit_editor.get_spec()}
+        self.editor_box.setTitle(f"Selected node: {n.name()}  [K-Fitting]")
 
     def _update_PQ_exclusivity(self):
         """Disable whichever of P / Q_ext on the Source/Sink editor the
@@ -1383,6 +1483,8 @@ class NetworkScreen(QWidget):
             self._apply_valve_edits()
         elif t == "check_valve":
             self._apply_check_valve_edits()
+        elif t == "k_fitting":
+            self._apply_k_fitting_edits()
 
     def _build_fluid(self):
         """Return the fluid object passed to the solver.
@@ -1440,20 +1542,7 @@ class NetworkScreen(QWidget):
     def _build_network(self):
         # Push any pending in-editor changes into the spec dicts so a
         # Solve without a prior Apply still uses what the user sees.
-        if self._cur_node is not None:
-            t = self.node_specs.get(self._cur_node.id, {}).get("type")
-            if t == "source_sink":
-                self._apply_source_sink_edits()
-            elif t == "junction":
-                self._apply_junction_edits()
-            elif t == "pipe":
-                self._apply_pipe_edits()
-            elif t == "fitting":
-                self._apply_fitting_edits()
-            elif t == "valve":
-                self._apply_valve_edits()
-            elif t == "check_valve":
-                self._apply_check_valve_edits()
+        self._flush_pending_editor_edits()
 
         # Partition canvas nodes by type.
         boundary_nodes = []
@@ -1589,7 +1678,7 @@ class NetworkScreen(QWidget):
             t = self.node_specs.get(cur.id, {}).get("type")
             if t in ("source_sink", "junction"):
                 return components, chain_node_ids, cur
-            if t not in ("pipe", "fitting", "valve", "check_valve"):
+            if t not in INLINE_TYPES:
                 return components, chain_node_ids, None
             if cur.id in visited_pipes:
                 raise ValueError(
@@ -1603,6 +1692,8 @@ class NetworkScreen(QWidget):
                 comp = self._build_fitting_component(cur)
             elif t == "valve":
                 comp = self._build_valve_component(cur)
+            elif t == "k_fitting":
+                comp = self._build_k_fitting_component(cur)
             else:
                 comp = self._build_check_valve_component(cur)
             self._pipe_components[cur.id] = comp
@@ -1659,6 +1750,11 @@ class NetworkScreen(QWidget):
             length           = _opt("L"),
             elevation_change = _opt("dz"),
             name             = pipe_node.name(),
+        )
+
+    def _build_k_fitting_component(self, node):
+        return build_k_fitting_from_spec(
+            self.node_specs[node.id], self.FITTING_CLS, name=node.name(),
         )
 
     def _build_fitting_component(self, node):
@@ -1911,7 +2007,7 @@ class NetworkScreen(QWidget):
                 P_Pa = P_dict.get(node.name())
                 self._set_widget(node, "P_result",
                                  self._format_pressure(P_Pa, P_unit))
-            elif t in ("pipe", "fitting", "valve", "check_valve"):
+            elif t in INLINE_TYPES:
                 comp = self._pipe_components.get(node.id)
                 if comp is None:
                     self._set_widget(node, "dP_result", "")
@@ -2014,6 +2110,7 @@ class NetworkScreen(QWidget):
         "fitting":     "fit_details_btn",
         "valve":       "valve_details_btn",
         "check_valve": "cv_details_btn",
+        "k_fitting":   "kfit_details_btn",
     }
 
     def _refresh_details_button_visibility(self):
@@ -2067,6 +2164,9 @@ class NetworkScreen(QWidget):
         elif t == "check_valve":
             rows = self._check_valve_details(n)
             NodeResultsDialog(self, f"Check valve details: {n.name()}", rows).exec()
+        elif t == "k_fitting":
+            rows = self._k_fitting_details(n)
+            NodeResultsDialog(self, f"K-Fitting details: {n.name()}", rows).exec()
 
     def _open_pipe_profile_window(self, node_name, profile_points):
         # Keep a reference on self so the non-modal window isn't garbage-
@@ -2160,6 +2260,26 @@ class NetworkScreen(QWidget):
         # Same shape as a regular valve; reuse so subclasses only override once.
         return self._valve_details(node)
 
+    def _k_fitting_details(self, node):
+        comp  = self._pipe_components[node.id]
+        cr    = self._last_result.component(comp)
+        fluid = self._last_result.fluid
+        rho   = float(fluid.density_si)
+        active, rows = _k_fitting_rows(comp, cr.mdot_kgs, fluid.viscosity_si)
+        mdot  = abs(cr.mdot_kgs)
+
+        P_unit = self.d_pressure.currentText()
+        rows += [
+            ("Flow:",       self._fmt_flow_for_details(cr.mdot_kgs, cr.Q_m3s)),
+            ("dP:",         _fmt_pressure_signed(cr.dP_Pa, P_unit)),
+            ("Inlet vel.:", _fmt_velocity_at_D(
+                mdot / (rho * active.inlet_area_si), active.Di_si)),
+        ]
+        if active.D_out_si != active.Di_si:
+            rows.append(("Outlet vel.:", _fmt_velocity_at_D(
+                mdot / (rho * active.outlet_area_si), active.D_out_si)))
+        return rows
+
     def _fmt_flow_for_details(self, mdot_kgs, Q_m3s):
         """Format the edge mass flow using the screen's current flow-unit
         selection, picking mass / volumetric source by dimensionality."""
@@ -2229,6 +2349,43 @@ def _qty_to_m(value_str, unit):
     if value_str is None or value_str == "":
         raise ValueError("missing diameter spec for velocity calculation")
     return ureg.Quantity(float(value_str), U.to_pint(unit)).to("m").magnitude
+
+
+def _k_fitting_rows(comp, mdot_signed, mu):
+    """Leading details-dialog rows for a generic K-correlation Fitting.
+
+    Returns (active, rows).  `active` is the fitting as the solver actually
+    evaluated it: the component itself for forward flow, its reversed
+    shadow (e.g. a contraction run backwards = an expansion) for reverse
+    flow, so the caller's velocity rows use the right inlet / outlet
+    diameters.  K is re-evaluated at the solved flow (inlet Reynolds number
+    from `mu`), referenced to the active inlet velocity head.
+    """
+    active = comp
+    if mdot_signed < 0.0:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            active = comp.reversed_shadow()
+
+    Re = active.reynolds(abs(mdot_signed), mu) if active.uses_Re else None
+    K_in = active.K_inlet(Re, warn=False)
+    K_raw = active.K_raw_last
+
+    corr_txt = k_correlation_label(comp.correlation)
+    if active is not comp:
+        corr_txt += f"  (reverse flow: {k_correlation_label(active.correlation)})"
+    rows = [("Correlation:", corr_txt)]
+    if active._clamped_last:
+        rows.append(("K (inlet):", f"0  (clamped; correlation K = {K_raw:.4g})"))
+    else:
+        rows.append(("K (inlet):", f"{K_in:.4g}"))
+        if abs(K_raw - K_in) > 1e-12 * max(abs(K_in), 1.0):
+            rows.append(("K (correlation ref.):", f"{K_raw:.4g}"))
+    if Re is not None:
+        rows.append(("Reynolds no.:", f"{Re:.4g}"))
+    if active.branch_fraction is not None:
+        rows.append(("Branch fraction:", f"{active.branch_fraction:.3f} (assumed)"))
+    return active, rows
 
 
 def _fitting_velocity_diameter(comp):

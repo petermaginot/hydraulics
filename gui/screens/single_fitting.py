@@ -38,11 +38,12 @@ from gui.widgets.fitting_editors import (
     FittingPropertiesEditor,
     ValvePropertiesEditor,
     CheckValvePropertiesEditor,
+    KCorrelationEditor,
 )
 from gui.throat import incompressible_throat_state
 from incompressible import (
     Incompressible_Fluid,
-    Bend, Valve, CheckValve, Orifice, Contraction_Expansion,
+    Bend, Valve, CheckValve, Orifice, Contraction_Expansion, Fitting,
 )
 
 # Pint dimensionality for unit dispatch in _format_mdot
@@ -60,6 +61,7 @@ class SingleFittingScreen(QWidget):
     CHECKVALVE_CLS      = CheckValve
     ORIFICE_CLS         = Orifice
     CONTRACTION_EXP_CLS = Contraction_Expansion
+    FITTING_CLS         = Fitting
 
     # Flow-rate unit list shown in the dropdown.
     FLOW_RATE_UNITS   = U.FLOW_RATE_INCOMPRESSIBLE
@@ -104,6 +106,7 @@ class SingleFittingScreen(QWidget):
             "Orifice plate",
             "Valve",
             "Check Valve",
+            "Correlation library (K-Fitting)",
         ])
         self.category_combo.currentIndexChanged.connect(self._on_category_changed)
 
@@ -112,11 +115,13 @@ class SingleFittingScreen(QWidget):
 
         self.valve_editor = ValvePropertiesEditor()
         self.cv_editor    = CheckValvePropertiesEditor()
+        self.kfit_editor  = KCorrelationEditor()
 
         self.editor_stack = QStackedWidget()
         self.editor_stack.addWidget(self.fit_editor)   # 0: bend/CE/orifice
         self.editor_stack.addWidget(self.valve_editor) # 1: valve
         self.editor_stack.addWidget(self.cv_editor)    # 2: check valve
+        self.editor_stack.addWidget(self.kfit_editor)  # 3: K-correlation fitting
 
         fit_box = QGroupBox("Fitting / valve")
         fit_v = QVBoxLayout(fit_box)
@@ -267,8 +272,9 @@ class SingleFittingScreen(QWidget):
     # ------------------------------------------------------------------
 
     # Maps outer combo index → (editor_stack page, fitting_editor type index or -1)
-    _CAT_PAGE = [0, 0, 0, 1, 2]
-    _CAT_FIT  = [0, 1, 2, -1, -1]   # FittingPropertiesEditor type index
+    _CAT_PAGE = [0, 0, 0, 1, 2, 3]
+    _CAT_FIT  = [0, 1, 2, -1, -1, -1]   # FittingPropertiesEditor type index
+    _CAT_K_FITTING = 5
 
     def _on_category_changed(self, idx):
         self.editor_stack.setCurrentIndex(self._CAT_PAGE[idx])
@@ -303,6 +309,11 @@ class SingleFittingScreen(QWidget):
             return (
                 self.cv_editor.build_component(self.CHECKVALVE_CLS),
                 "check_valve",
+            )
+        if cat == self._CAT_K_FITTING:
+            return (
+                self.kfit_editor.build_component(self.FITTING_CLS),
+                "k_fitting",
             )
         # Fitting (Bend / CE / Orifice) — delegate to FittingPropertiesEditor
         fit_idx = self._CAT_FIT[cat]
@@ -411,10 +422,25 @@ class SingleFittingScreen(QWidget):
                 if throat:
                     result_lines += self._format_throat_incompressible(throat)
 
+            if kind == "k_fitting":
+                result_lines.append(
+                    self._k_fitting_line(fitting, mdot_kgs, fluid.viscosity_si)
+                )
+
             for w in caught:
                 warn_lines.append(str(w.message))
 
         return result_lines, warn_lines
+
+    @staticmethod
+    def _k_fitting_line(fitting, mdot_kgs, mu):
+        """Result line with the K a generic Fitting applied at this flow,
+        referenced to its inlet velocity head (Re from inlet viscosity)."""
+        Re = fitting.reynolds(mdot_kgs, mu) if fitting.uses_Re else None
+        K  = fitting.K_inlet(Re, warn=False)
+        note = (f"  (clamped; correlation K = {fitting.K_raw_last:.4g})"
+                if fitting._clamped_last else "")
+        return f"{'K (inlet-referenced):':28s} {K:.4g}{note}"
 
     # ------------------------------------------------------------------
     # Formatting helpers

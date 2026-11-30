@@ -58,7 +58,7 @@ def _ask_locate_csv(parent, pipe_name, missing_path, exc):
 
 
 # Spec-type discriminator -> NodeGraphQt registered type id.  Both regimes
-# register the same six node classes (see network.py at the top).
+# register the same seven node classes (see network.py at the top).
 _SPEC_TYPE_TO_NODEGRAPH_TYPE = {
     "source_sink":  "pipe.SourceSinkNode",
     "junction":     "pipe.JunctionNode",
@@ -66,6 +66,7 @@ _SPEC_TYPE_TO_NODEGRAPH_TYPE = {
     "fitting":      "pipe.FittingNode",
     "valve":        "pipe.ValveNode",
     "check_valve":  "pipe.CheckValveNode",
+    "k_fitting":    "pipe.KFittingNode",
 }
 
 

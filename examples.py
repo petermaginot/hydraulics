@@ -2152,12 +2152,343 @@ def benchmark_dmdot_dT():
         )
 
 
+def example_vessel_blowdown_kimray(show=True, png_path=None):
+    """Blowdown of a 5 bbl vessel through a 2" vent line and a wide-open
+    Kimray control valve into an 8" pipeline held at 40 psig.
+
+    Vessel: 36" OD x 1.5" wall carbon steel, 2:1 semi-elliptical heads,
+    vertical, 5 bbl inside volume; 1000 psig / 80 F methane-ethane gas.
+    Vent path, in flow order (2" Sch 80, ID 1.939"):
+        nozzle entrance (sharp, K = 0.5 -- assumed; no entrance correlation
+            is registered yet, improvements.md item 37)
+        threaded 90 ell, 10 ft, ell, 10 ft, ell, 10 ft, ell
+        Kimray 2200 SMT PO, 3/8" linear trim, wide open (Cv = 4.0); the
+            3/8" seat is the valve's choke throat
+        ell, 10 ft, ell
+        sudden expansion 2" Sch 80 -> 8" Sch 40 (ID 7.981"; a sharp
+            expansion stands in for the reducer)
+    Sink: the 8" pipeline at 40 psig.  Ambient 80 F still air (h_outer =
+    5 W/m^2/K assumed).  Elbows: Darby 3-K, "Elbow, 90°, threaded,
+    standard, (r/D = 1)".  Pipe roughness 0.0018" (commercial steel); no
+    elevation change.
+
+    Plots vessel pressure, vessel gas and wall temperature, and the gas
+    temperature at the start of the 8" pipeline (T_downstream_K: the
+    state at 40 psig after the jet expansion, which the chain alone does
+    not reach while the valve is choked).  Also shown: the coldest point
+    inside the 2" chain (T_min_K) and the mass flow.
+
+    Args:
+        show     : call plt.show() at the end.
+        png_path : if given, save the figure there.
+
+    Returns:
+        (result, model) -- the TransientResult and the Transient_Model.
+    """
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from compressible_flow import Fitting as Compressible_Fitting
+    from transient import Transient_Model, Vessel
+
+    q = ureg.Quantity
+    psig = lambda p: q(p + 14.696, "psi")
+    to_psig = lambda P_Pa: P_Pa / 6894.757 - 14.696
+    to_F = lambda T_K: (T_K - 273.15) * 9.0 / 5.0 + 32.0
+    T_80F = q(80.0, "degF").to("K").magnitude
+
+    # Gas: the methane / ethane fractions of the injection-gas analysis,
+    # with the trace C3+, N2, CO2 and water dropped (normalized by
+    # define_composition).  Keeps the vessel out of the two-phase envelope.
+    AS = composition.define_composition(y_Methane=0.90241, y_Ethane=0.06915,
+                                        eos="HEOS")
+
+    ID_2in = q(1.939, "inch")          # 2" Sch 80
+    ID_8in = q(7.981, "inch")          # 8" Sch 40
+    roughness = q(0.0018, "inch")
+
+    def ell():
+        return Compressible_Fitting("Darby3K", {
+            "Di": ID_2in, "name": "Elbow, 90°, threaded, standard, (r/D = 1)"})
+
+    def pipe_10ft():
+        return Compressible_Line_Segment(roughness=roughness, id_val=ID_2in,
+                                         length=q(10.0, "ft"),
+                                         elevation_change=0.0)
+
+    kimray = Compressible_Valve(Di=ID_2in, Cv=4.0,
+                                minimum_diameter=q(0.375, "inch"),
+                                name="Kimray 2200 SMT PO, 3/8 trim, wide open")
+    chain = [
+        Compressible_Valve(Di=ID_2in, K=0.5, name="nozzle entrance"),
+        ell(), pipe_10ft(), ell(), pipe_10ft(), ell(), pipe_10ft(), ell(),
+        kimray,
+        ell(), pipe_10ft(), ell(),
+        Compressible_Contraction_Expansion(Di_US=ID_2in, Di_DS=ID_8in),
+    ]
+
+    model = Transient_Model()
+    vessel = model.add_vessel(Vessel.cylinder(
+        "vessel", D_i=q(36.0 - 2 * 1.5, "inch"),
+        wall_thickness=q(1.5, "inch"), volume=q(5.0, "oil_bbl"),
+        heads="ellipsoidal", orientation="vertical",
+        P0=psig(1000.0), T0=T_80F,
+        wall_density=7850.0, wall_cp=490.0,
+        h_inner="calc", h_outer=5.0, T_ambient=T_80F,
+    ))
+    model.add_boundary("pipeline", P=psig(40.0), T=T_80F)
+    model.add_connection("vent", "vessel", "pipeline", chain)
+
+    print(f"Vessel: {vessel.volume_si:.4f} m^3, inside area "
+          f"{vessel.inner_area_si:.3f} m^2, wall {vessel.wall_mass_si:.0f} kg; "
+          f"Kimray K = {kimray.K:.0f} (Cd_eff {kimray.Cd_eff:.2f})")
+
+    t_start = time.perf_counter()
+    res = model.run(AS, t_end=1800.0, thermal="energy_balance",
+                    n_samples=300)
+    print(f"Run time {time.perf_counter() - t_start:.1f} s")
+    print(res.summary())
+
+    s, c = res.vessels["vessel"], res.connections["vent"]
+    P_psig = to_psig(s["P_Pa"])
+
+    def first_time_below(psig_level):
+        below = np.nonzero(P_psig <= psig_level)[0]
+        return res.t[below[0]] if len(below) else float("nan")
+
+    choked_t = res.t[np.asarray(c["choked"], dtype=bool)]
+    lb_per_min = c["mdot_kgs"] * 2.20462 * 60.0
+    print(f"Time to 100 psig: {first_time_below(100.0):.0f} s; to within "
+          f"1 psi of the pipeline: {first_time_below(41.0):.0f} s")
+    print(f"Min temperatures: vessel gas {to_F(np.nanmin(s['T_K'])):.0f} F, "
+          f"wall {to_F(np.nanmin(s['T_wall_K'])):.1f} F, inside the 2\" "
+          f"chain {to_F(np.nanmin(c['T_min_K'])):.0f} F, 8\" pipeline inlet "
+          f"{to_F(np.nanmin(c['T_downstream_K'])):.0f} F")
+    print(f"Peak flow {np.nanmax(lb_per_min):.1f} lb/min "
+          f"({np.nanmax(c['mdot_kgs']):.3f} kg/s); valve choked until "
+          f"t = {choked_t.max() if len(choked_t) else 0.0:.0f} s")
+
+    fig, ax = plt.subplots(3, 1, sharex=True, figsize=(9, 10))
+    ax[0].plot(res.t, P_psig, color="C0")
+    ax[0].set_ylabel("Vessel pressure [psig]")
+    ax[1].plot(res.t, to_F(s["T_K"]), color="C0", label="vessel gas")
+    ax[1].plot(res.t, to_F(s["T_wall_K"]), color="C1", label="vessel wall")
+    ax[1].plot(res.t, to_F(c["T_downstream_K"]), color="C2",
+               label='gas at 8" pipeline inlet (40 psig)')
+    ax[1].plot(res.t, to_F(c["T_min_K"]), ":", color="C3",
+               label='coldest point in 2" vent line')
+    ax[1].set_ylabel("Temperature [°F]")
+    ax[1].legend(fontsize=8)
+    ax[2].plot(res.t, lb_per_min, color="C0")
+    if len(choked_t):
+        for a in ax:
+            a.axvspan(0.0, choked_t.max(), color="0.9", zorder=0)
+        ax[2].text(0.5 * choked_t.max(), 0.9 * np.nanmax(lb_per_min),
+                   "valve choked", ha="center", fontsize=8)
+    ax[2].set_ylabel("Mass flow [lb/min]")
+    ax[2].set_xlabel("Time [s]")
+    for a in ax:
+        a.grid(True, alpha=0.3)
+    fig.suptitle('5 bbl vessel, 1000 psig -> 40 psig pipeline through 2" '
+                 'vent and Kimray 2200 (Cv 4.0)', fontsize=10)
+    fig.tight_layout()
+    if png_path:
+        fig.savefig(png_path, dpi=130)
+    if show:
+        plt.show()
+    return res, model
+
+
+def example_vessel_blowdown_liquid(show=True, png_path=None):
+    """Blowdown of a vertical vessel partly full of water through a 1/8"
+    sharp-edged orifice into a receiver held at 50 psig; time to 60 psig
+    under three thermal assumptions.
+
+    Vessel: 36" OD x 1.5" wall carbon steel (ID 33"), 2:1 semi-elliptical
+    heads, vertical, 8 ft seam to seam (taken as the tangent-to-tangent
+    shell length).  Water level 3 ft above the lower seam.  Gas: the
+    methane / ethane mix of example_vessel_blowdown_kimray, 1000 psig and
+    100 F.  Orifice: 1/8" bore, Cd = 0.61 (sharp edge, small beta; far
+    below the RHG correlation's range, so fixed) in a 2" Sch 80 nozzle.
+
+    Thermal cases (Transient_Model.run thermal=...):
+        "adiabatic"       no heat transfer.
+        "energy_balance"  gas <-> lumped wall + water, natural convection
+                          inside; still air outside (h_outer = 5 W/m^2/K
+                          assumed, as in the Kimray example), 100 F ambient.
+        "isothermal"      gas held at 100 F.
+
+    The transient model is gas-only, so the liquid enters two ways:
+      * Volume: the gas volume is the vessel volume less the liquid
+        volume (fluids.TANK.V_from_h).  The liquid is incompressible and
+        static, so the gas volume is constant.
+      * Heat: the water's heat capacity is added to the lumped wall
+        (wall_mass = steel + water, mass-weighted cp), i.e. the water and
+        the steel share one temperature.  The gas exchanges heat over the
+        dry wall area plus the liquid free surface, both with the same
+        natural-convection coefficient (vertical-wall correlation, gas
+        height as L_char).  Both thermal masses dwarf the gas's, so the
+        lumped temperature barely moves; the contact area is what matters.
+    Not modelled: evaporation, gas solubility in the water, and hydrate
+    formation -- the adiabatic case's gas temperatures are far inside the
+    hydrate region for wet natural gas.
+
+    Args:
+        show     : call plt.show() at the end.
+        png_path : if given, save the figure there.
+
+    Returns:
+        (results, vessel) -- {thermal mode: TransientResult} and the
+        Vessel used for every case.
+    """
+    import fluids
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from transient import Transient_Model, Vessel
+
+    q = ureg.Quantity
+    psig = lambda p: q(p + 14.696, "psi")
+    to_psig = lambda P_Pa: P_Pa / 6894.757 - 14.696
+    to_F = lambda T_K: (T_K - 273.15) * 9.0 / 5.0 + 32.0
+    T_100F = q(100.0, "degF").to("K").magnitude
+    P0 = psig(1000.0).to("Pa").magnitude
+    P_receiver = psig(50.0)
+    P_stop = psig(60.0)
+
+    AS = composition.define_composition(y_Methane=0.90241, y_Ethane=0.06915,
+                                        eos="HEOS")
+
+    # --- Geometry -----------------------------------------------------------
+    D_i = q(36.0 - 2 * 1.5, "inch").to("m").magnitude
+    L_shell = q(8.0, "ft").to("m").magnitude
+    t_wall = q(1.5, "inch").to("m").magnitude
+    head_depth = 0.25 * D_i                       # 2:1 semi-elliptical
+    h_liq = head_depth + q(3.0, "ft").to("m").magnitude   # from vessel bottom
+
+    # Full vessel: outside area and steel wall mass (Vessel.cylinder does
+    # the fluids.TANK add_thickness bookkeeping).
+    full = Vessel.cylinder("full", D_i=D_i, length=L_shell,
+                           wall_thickness=t_wall, P0=P0, T0=T_100F,
+                           heads="ellipsoidal", orientation="vertical")
+    tank = fluids.TANK(D=D_i, L=L_shell, horizontal=False,
+                       sideA="ellipsoidal", sideB="ellipsoidal",
+                       sideA_a_ratio=0.25, sideB_a_ratio=0.25)
+    V_liq = tank.V_from_h(h_liq)
+    V_gas = tank.V_total - V_liq
+    A_dry = tank.A - tank.SA_from_h(h_liq)        # gas-wetted wall
+    A_surface = math.pi * D_i ** 2 / 4.0          # level is in the shell
+    gas_height = (L_shell + 2.0 * head_depth) - h_liq
+
+    # --- Lumped wall + water thermal mass ------------------------------------
+    rho_w = CP.PropsSI("Dmass", "T", T_100F, "P", P0, "Water")
+    cp_w = CP.PropsSI("Cpmass", "T", T_100F, "P", P0, "Water")
+    m_liq = rho_w * V_liq
+    m_steel, cp_steel = full.wall_mass_si, full.wall_cp_si
+    m_lumped = m_steel + m_liq
+    cp_lumped = (m_steel * cp_steel + m_liq * cp_w) / m_lumped
+
+    vessel = Vessel("vessel", volume=V_gas, P0=P0, T0=T_100F,
+                    inner_area=A_dry + A_surface,
+                    outer_area=full.outer_area_si,
+                    wall_mass=m_lumped, wall_cp=cp_lumped,
+                    L_char=gas_height, orientation="vertical",
+                    h_inner="calc", h_outer=5.0, T_ambient=T_100F)
+
+    print(f"Vessel: total {tank.V_total:.4f} m^3, liquid {V_liq:.4f} m^3 "
+          f"(h = {h_liq:.3f} m), gas {V_gas:.4f} m^3; gas height "
+          f"{gas_height:.3f} m")
+    print(f"Gas contact area: dry wall {A_dry:.3f} m^2 + liquid surface "
+          f"{A_surface:.3f} m^2; outside area {full.outer_area_si:.3f} m^2")
+    print(f"Thermal mass: steel {m_steel:.0f} kg x {cp_steel:.0f} J/kg/K, "
+          f"water {m_liq:.0f} kg x {cp_w:.0f} J/kg/K -> lumped "
+          f"{m_lumped:.0f} kg x {cp_lumped:.0f} J/kg/K")
+
+    with warnings.catch_warnings():
+        # beta = 0.064 and Do < 12.5 mm are outside the RHG range; the
+        # correlation is bypassed by Cd_override anyway.
+        warnings.simplefilter("ignore", UserWarning)
+        orifice = Compressible_Orifice(Di=q(1.939, "inch"),
+                                       Do=q(0.125, "inch"),
+                                       Cd_override=0.61,
+                                       name='1/8" sharp-edged orifice')
+
+    def make_model():
+        model = Transient_Model()
+        model.add_vessel(vessel)
+        model.add_boundary("receiver", P=P_receiver, T=T_100F)
+        model.add_connection("vent", "vessel", "receiver", [orifice])
+        return model
+
+    results = {}
+    for thermal in ("adiabatic", "energy_balance", "isothermal"):
+        print(f"\n=== {thermal} ===")
+        t_start = time.perf_counter()
+        # 30 s samples over 3 h; the P_stop event ends the run first.
+        res = make_model().run(AS, t_end=3 * 3600.0, thermal=thermal,
+                               P_stop=P_stop, n_samples=360)
+        print(f"Run time {time.perf_counter() - t_start:.1f} s")
+        print(res.summary())
+        results[thermal] = res
+
+    def time_to_stop(res):
+        return res.t[-1] if "P_stop" in res.stop_reason else float("nan")
+
+    print("\n=== Time to 60 psig (receiver at 50 psig) ===")
+    print(f"{'case':16s} {'time [min]':>10s} {'min gas T [F]':>14s} "
+          f"{'end gas T [F]':>14s} {'gas vented [kg]':>16s} "
+          f"{'peak flow [lb/min]':>19s}")
+    for thermal, res in results.items():
+        s, c = res.vessels["vessel"], res.connections["vent"]
+        t_stop = time_to_stop(res)
+        print(f"{thermal:16s} {t_stop / 60.0:10.1f} "
+              f"{to_F(np.nanmin(s['T_K'])):14.0f} {to_F(s['T_K'][-1]):14.0f} "
+              f"{s['m_kg'][0] - s['m_kg'][-1]:16.2f} "
+              f"{np.nanmax(c['mdot_kgs']) * 2.20462 * 60.0:19.2f}")
+        if not np.isfinite(t_stop):
+            print(f"  {thermal}: 60 psig not reached; last sample "
+                  f"{to_psig(s['P_Pa'][-1]):.0f} psig, "
+                  f"{to_F(s['T_K'][-1]):.0f} F at {res.t[-1] / 60.0:.1f} min. "
+                  f"Stopped: {res.stop_reason}")
+
+    fig, ax = plt.subplots(2, 1, sharex=True, figsize=(9, 8))
+    for k, (thermal, res) in enumerate(results.items()):
+        s = res.vessels["vessel"]
+        t_min = res.t / 60.0
+        ax[0].plot(t_min, to_psig(s["P_Pa"]), color=f"C{k}", label=thermal)
+        ax[1].plot(t_min, to_F(s["T_K"]), color=f"C{k}",
+                   label=f"{thermal} gas")
+        if thermal == "energy_balance":
+            ax[1].plot(t_min, to_F(s["T_wall_K"]), "--", color=f"C{k}",
+                       label="energy_balance wall + water")
+    for level, label in ((60.0, "60 psig stop"), (50.0, "receiver 50 psig")):
+        ax[0].axhline(level, color="0.5", ls=":", lw=1)
+        ax[0].text(0.0, level, f" {label}", va="bottom", fontsize=8,
+                   color="0.4")
+    ax[0].set_ylabel("Vessel pressure [psig]")
+    ax[0].legend(fontsize=8)
+    ax[1].set_ylabel("Temperature [°F]")
+    ax[1].set_xlabel("Time [min]")
+    ax[1].legend(fontsize=8)
+    for a in ax:
+        a.grid(True, alpha=0.3)
+    fig.suptitle('36" OD x 8 ft vessel, 3 ft water, 1000 -> 60 psig through '
+                 '1/8" orifice (Cd 0.61) to 50 psig', fontsize=10)
+    fig.tight_layout()
+    if png_path:
+        fig.savefig(png_path, dpi=130)
+    if show:
+        plt.show()
+    return results, vessel
+
+
 if __name__ == "__main__":
+
+    # example_vessel_blowdown_kimray()
+    example_vessel_blowdown_liquid()
 
     # test_compressible_fittings()
     # test_compressible_line_segment_csv()
     # test_comp_hydraulics()
-    test_incompressible_p2p()
+    # test_incompressible_p2p()
     # test_incompressible_cont()
     # test_incompressible_csv_profile()
     #test_K()

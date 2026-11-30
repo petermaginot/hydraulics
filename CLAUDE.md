@@ -13,6 +13,7 @@ The repo already carries dense design docs. Read them before making architectura
 - [network.md](network.md) — `Network` / `Compressible_Network` solver internals: residual form, reverse-flow handling, check-valve treatment, save/load format, open work.
 - [gui/GUI.md](gui/GUI.md) — PySide6 GUI architecture, screen routing, `AppState`, NodeGraphQt canvas, persistence.
 - [FlowState.md](FlowState.md) — the `FlowState` container the compressible layer passes between functions.
+- [transient.md](transient.md) — transient vessel blowdown / filling model (`transient.py`): equations, thermal modes, chain-choke handling, near-equalization regularization, validation results.
 - [troubleshooting.md](troubleshooting.md) — symptom-first diagnostic guide for solver/GUI runs.
 - [improvements.md](improvements.md) — punch list of known bugs, gaps and polish. The table at the top lists what is still open. Finished items are kept as short stubs because code comments cite their IDs (R5.2, R7, item 16, §4 …), so don't renumber or delete them.
 

@@ -170,6 +170,8 @@ The network solvers call it through `_reversed_component()`.
 
 **Adding a correlation.** Call `fitting_correlations.register_correlation(name, KCorrelation(...))`. `func` can be any callable that returns K; the `KCorrelation` docstring lists the metadata fields. Saved networks store the correlation name and its SI params under `kind: "fitting"`.
 
+**In the GUI.** Use the **+ K-Fitting** canvas node on either network screen, or the "Correlation library" category of the single-fitting calculators. The input form is generated from the registry, so a registered correlation appears there automatically. See [gui/GUI.md](gui/GUI.md).
+
 ### Module-level helpers
 - `_to_si(val, unit)` — convert a pint `Quantity` or plain float to an SI float magnitude.
 - `_resolve_id(id_si, od_si, wt_si, tol)` — resolve inner diameter from any combination of ID / OD / WT, warning when all three are supplied and disagree.
@@ -394,6 +396,24 @@ Experimental wall heat-transfer estimation for a hot pipe with internal gas flow
 - **`calc_heat_transfer()`** — sweeps a range of gas flow rates and, for each, computes the inside-film heat-transfer coefficient via the Gnielinski turbulent correlation (`ht.conv_internal.turbulent_Gnielinski`) using CoolProp-derived `Re`, `Pr`, and `k`. Returns/plots total heat transferred and the corresponding gas temperature rise across the pipe length.
 
 This module is currently a standalone calculator; the `q_wall` parameter in `compressible.Line_Segment.dP_dT()` accepts a fixed total wall heat input rather than calculating it from a coupled film-coefficient calculation - at some point I'll work on improving that.
+
+---
+
+## Transient vessels — [transient.py](transient.py)
+
+Single-phase vessel blowdown, filling and equalization over time. Lumped vessels and constant-(P, T) boundaries are joined by series chains of the compressible components. Each chain is solved quasi-steadily (choke-aware) at every time step, and each vessel's mass, internal energy and wall temperature are integrated with `solve_ivp`. Design, sources and validation: [transient.md](transient.md). Self-tests: `python transient.py`.
+
+- **`Vessel(name, volume, P0, T0, *, inner_area, outer_area, wall_mass, wall_cp, L_char, orientation, h_inner="calc", h_outer, T_ambient, T_wall0)`**: one lumped gas volume with one lumped wall node. Has `to_dict` / `from_dict`.
+- **`Vessel.cylinder(name, D_i, length=None, wall_thickness, P0, T0, *, volume=None, heads="flat", ...)`**: cylinder with flat, 2:1 `"ellipsoidal"` or `"hemispherical"` heads, sized by shell length or by total volume. Derives the volume, both areas, the wall mass and the convection length (via `fluids.TANK`, as HydDown does).
+- **`Transient_Model`**: `add_vessel(vessel)`, `add_boundary(name, P, T)`, `add_connection(name, from_node, to_node, components, open_at=0, close_at=None)`.
+- **`Transient_Model.run(AS, t_end, *, thermal="energy_balance", P_stop=None, stop_at_equilibrium=True, t_eval=None, n_samples=200, rtol=1e-4, method="RK23")`**: returns a `TransientResult`.
+  - Thermal modes: `energy_balance`, `adiabatic`, `isothermal`, `equilibrium` (gas and wall at one temperature).
+  - The run stops if a vessel turns two-phase, and warns if a chain exit does.
+- **`TransientResult`**: time histories in SI units for each vessel (P, T, wall T, mass) and each connection (signed mdot, choked flag, exit P/T, minimum T along the chain, temperature at the downstream node's pressure, cumulative mass). Has `summary()` and `plot()`.
+
+Worked example: `example_vessel_blowdown_kimray()` in [examples.py](examples.py) blows a 5 bbl vessel down through a 2" vent line and a Kimray control valve into a 40 psig pipeline.
+
+[vessel_heat.py](vessel_heat.py) has `h_inner_natural(AS, T_wall, L, orientation)`, the inside-wall natural-convection coefficient (Churchill–Chu correlations via `ht`).
 
 ---
 

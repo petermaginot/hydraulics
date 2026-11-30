@@ -61,8 +61,8 @@ from network import (
     _reversed_component, _to_si_or_none, _to_pint_qty,
 )
 from compressible_flow import (
-    _build_phase_limits, _safe_update_PT, _safe_flowstate_update_PT,
-    _solve_mdot_for_outlet_P, _subsonic_mdot_bound,
+    _build_phase_limits, _safe_update_PT,
+    chain_mdot_for_outlet_P,
     _metastable_gas_inside_envelope, _inside_envelope,
     FlowState, ChokedFlowError,
 )
@@ -1097,91 +1097,32 @@ class Compressible_Network(Network):
                 return (_WALK_FAIL_P_PA, T_in_e, abstract_state.hmass(),
                         inlet_i, outlet_i, False, mdot_penalty)
 
-            # Single-component edge (the common relief-valve case):
-            # delegate to component.dmdot_dT(fs, P2).  This is much
-            # faster than the multi-component brentq path -- the
-            # component-level method knows its own internal throat
-            # geometry (Cd*A_bore for Orifice, pi*D_min^2/4 for
-            # constricted Valve / CheckValve) so it can dispatch to
-            # compressible_dA Mode 2's exact bracketing instead of
-            # our generic G_max * A_min estimate, which is way too
-            # generous for components with an internal restriction and
-            # otherwise exhausts the retreat budget.
-            if len(edge.components) == 1:
-                comp = edge.components[0]
-                _safe_update_PT(abstract_state, P_in_e, T_in_e,
-                                T_cric, P_bar, T_c, P_c)
-                fs = FlowState(
-                    abstract_state, max(mdot_trial, 1.0e-9),
-                    A=node_area[inlet_i], z=z_in_e,
-                    T_cricondentherm=T_cric, P_cricondenbar=P_bar,
-                    T_critical=T_c, P_critical=P_c,
-                )
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", UserWarning)
-                        comp.dmdot_dT(fs, P2=P_target)
-                except ChokedFlowError as exc:
-                    _safe_update_PT(abstract_state, exc.P_outlet,
-                                    exc.T_outlet, T_cric, P_bar, T_c, P_c)
-                    return (exc.P_outlet, exc.T_outlet,
-                            abstract_state.hmass(),
-                            inlet_i, outlet_i, False, exc.mdot_choked)
-                except (RuntimeError, ValueError):
-                    _safe_update_PT(abstract_state, P_in_e, T_in_e,
-                                    T_cric, P_bar, T_c, P_c)
-                    return (_WALK_FAIL_P_PA, T_in_e,
-                            abstract_state.hmass(),
-                            inlet_i, outlet_i, False, mdot_penalty)
-                return (fs.P, fs.T, fs.AS.hmass(),
-                        inlet_i, outlet_i, False, fs.mdot)
-
-            # Multi-component edge: drive an outer brentq over mdot
-            # whose forward closure walks the whole chain.
-            # Choke bound: loose upper bound on the subsonic mass flow for
-            # the smallest component inlet area along the edge.  True choke
-            # under friction is lower; the helper's retreat handles it.
+            # Both shapes go through the shared chain solve.  A single
+            # component uses its own dmdot_dT, which knows its internal
+            # throat (Orifice Cd*A_bore, a throated Valve's minimum
+            # diameter) and so brackets exactly; a longer chain drives a
+            # brentq over a forward walk of the whole edge.  When the edge
+            # chokes, both fall back to locating the choke directly, so a
+            # choked pipe + valve vent returns its choked flow rather than
+            # the zero-flow penalty (improvements.md, item 38).
             _safe_update_PT(abstract_state, P_in_e, T_in_e,
                             T_cric, P_bar, T_c, P_c)
             fs = FlowState(
-                abstract_state, 0.0,
+                abstract_state, max(mdot_trial, 1.0e-9),
                 A=node_area[inlet_i], z=z_in_e,
                 T_cricondentherm=T_cric, P_cricondenbar=P_bar,
                 T_critical=T_c, P_critical=P_c,
             )
-            A_min = min(c.inlet_area_si for c in edge.components)
-            mdot_choked = _subsonic_mdot_bound(fs, A_min)
-            fs.mdot = max(mdot_trial, 1.0e-9 * mdot_choked)
-
-            def forward_at_mdot(mdot_t):
-                _safe_flowstate_update_PT(fs, P_in_e, T_in_e)
-                fs.A    = node_area[inlet_i]
-                fs.z    = z_in_e
-                fs.mdot = mdot_t
-                for c in edge.components:
-                    c.dP_dT(fs)
-
-            # Brentq tolerance: tight enough that LM's FD perturbation of
-            # the upstream-node P / T produces a clean signal in
-            # mdot_solved, but not so tight that the inner brentq
-            # dominates wall-time.
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
-                    mdot_solved = _solve_mdot_for_outlet_P(
-                        fs, P_target,
-                        forward_at_mdot=forward_at_mdot,
-                        mdot_choked=mdot_choked,
-                        mdot_guess=max(mdot_trial, 1.0e-3 * mdot_choked),
-                        xtol_factor=1.0e-8,
-                        rtol=1.0e-9,
+                    mdot_solved, _choked = chain_mdot_for_outlet_P(
+                        edge.components, fs,
+                        P_in_e, T_in_e, node_area[inlet_i], z_in_e,
+                        P_target,
+                        mdot_guess=mdot_trial if mdot_trial > 0.0 else None,
                         caller_name=f"walk_edge_inverse[{edge.name}]",
                     )
-            except ChokedFlowError as exc:
-                _safe_update_PT(abstract_state, exc.P_outlet, exc.T_outlet,
-                                T_cric, P_bar, T_c, P_c)
-                return (exc.P_outlet, exc.T_outlet, abstract_state.hmass(),
-                        inlet_i, outlet_i, False, exc.mdot_choked)
             except (RuntimeError, ValueError):
                 _safe_update_PT(abstract_state, P_in_e, T_in_e,
                                 T_cric, P_bar, T_c, P_c)
@@ -2333,6 +2274,77 @@ def _test_inverse_single_relief_valve():
     assert rel_err < 1e-5
 
 
+def _test_inverse_multi_component_choke():
+    """Vessel -> (20 m of 2" pipe + 0.6-beta orifice) -> atmosphere.
+
+    A two-component inverse edge that chokes.  Before chain_mdot_for_outlet_P
+    the multi-component path raised "failed to bracket" (the back pressure
+    is far below the choke-exit pressure) and the edge fell to the zero-flow
+    penalty, so the network reported mdot = 0 for a choked blowdown vent
+    (improvements.md item 38).
+
+    Checks, independently of the helper's own bisection:
+      * the solved mdot is positive and below the frictionless nozzle
+        bound Cd*A_bore*G_max at the vessel state;
+      * a forward walk at 0.999*mdot passes, and exits well above P_atm
+        (so the chain really is choked);
+      * a forward walk at 1.001*mdot fails (mdot is the choke).
+    """
+    from compressible_flow import (
+        Line_Segment, Orifice, _ideal_gas_G_max, _safe_flowstate_update_PT,
+    )
+    import CoolProp.CoolProp as CP
+
+    AS = CP.AbstractState("HEOS", "Nitrogen")
+    T_cric, P_bar, T_c, P_c = _build_phase_limits(AS)
+
+    P_vessel, T_vessel, D_vessel = 50.0e5, 300.0, 0.5
+    P_atm = 101325.0
+    D = 2.0 * 0.0254
+    pipe = Line_Segment(roughness=4.5e-5, id_val=D, length=20.0,
+                        elevation_change=0.0)
+    vent = Orifice(Di=D, Do=0.6 * D, Cd_override=0.62)
+
+    net = Compressible_Network()
+    net.add_node("vessel", P=P_vessel, T=T_vessel, diameter=D_vessel)
+    net.add_node("atm", P=P_atm)
+    net.add_edge("vent", "vessel", "atm", [pipe, vent])
+    result = net.solve(AS, mdot_init_kgs=1.0, verbose=True)
+    assert result["converged"]
+    mdot = result["mdot_kgs"]["vent"]
+
+    _safe_update_PT(AS, P_vessel, T_vessel, T_cric, P_bar, T_c, P_c)
+    A_bore = math.pi * (0.6 * D) ** 2 / 4.0
+    mdot_nozzle = 0.62 * A_bore * _ideal_gas_G_max(AS)
+    A_vessel = math.pi * D_vessel ** 2 / 4.0
+    fs = FlowState(AS, mdot, A=A_vessel, T_cricondentherm=T_cric,
+                   P_cricondenbar=P_bar, T_critical=T_c, P_critical=P_c)
+
+    def walk(m):
+        _safe_flowstate_update_PT(fs, P_vessel, T_vessel)
+        fs.A, fs.z, fs.mdot = A_vessel, 0.0, m
+        pipe.dP_dT(fs)
+        vent.dP_dT(fs)
+        return fs.P
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        P_exit_below = walk(0.999 * mdot)
+        try:
+            walk(1.001 * mdot)
+            above_fails = False
+        except (RuntimeError, ValueError):
+            above_fails = True
+
+    print(f"[inv-multi-choke]  mdot = {mdot:.5f} kg/s "
+          f"(nozzle bound {mdot_nozzle:.5f}); exit P at 0.999*mdot = "
+          f"{P_exit_below/1e5:.2f} bar; walk at 1.001*mdot fails: "
+          f"{above_fails}")
+    assert 0.0 < mdot < mdot_nozzle
+    assert P_exit_below > 2.0 * P_atm
+    assert above_fails
+
+
 def _test_inverse_relief_from_junction():
     """Three-node network: an inlet feeds a junction which splits to a
     main outlet (P-spec) and a relief vent (P-spec, lower).  Both
@@ -3251,6 +3263,8 @@ if __name__ == "__main__":
     _test_orifice_choke()
     print()
     _test_inverse_single_relief_valve()
+    print()
+    _test_inverse_multi_component_choke()
     print()
     _test_check_valve_forward()
     print()

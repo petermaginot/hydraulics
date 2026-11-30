@@ -42,7 +42,18 @@ are in git history; the current behaviour is documented in
 | 30 | decision | `_area_match` between components is lossless |
 | 31 | gap | Forward-walk choke of plain K fittings is a generic failure |
 | 32 | gap | Orifice / contraction vena-contracta choke area |
-| 34–37 | mixed | Generic `Fitting` follow-ups: GUI, tee split check, negative K, more correlations |
+| 39 | bug | `choked_mass_flux` seed probe near the dew line gives a false choke |
+| 34–37 | mixed | Generic `Fitting` follow-ups: Valve/CV editors onto the registry, tee split check, negative K, more correlations |
+| T1 | gap | Transient model: GUI workflow |
+| T2 | gap | Transient model: pipe hold-up (lumped line-pack volumes) |
+| T3 | gap | Transient model: vessels coupled to a full `Compressible_Network` |
+| T4 | gap | Transient model: 1-D wall conduction, composite walls, fire heat load |
+| T5 | gap | Transient model: valve opening / closing ramps |
+| T6 | gap | Transient model: 1-D distributed solver for fast transients and ruptures |
+| T7 | gap | Transient model: multiphase (two-phase vessel, HEM flow) |
+| T8 | gap | Transient model: mixed-convection coefficient while filling |
+| T9 | polish | Transient model: stiff equalization tail (slow, small residual drift) |
+| T10 | gap | Transient model: orientation-resolved inside coefficient on heads |
 
 ---
 
@@ -630,6 +641,56 @@ diagnostic and the LGE constants were re-derived and match the code.
     area with no vena contracta allowance. No openly accessible
     reference for the magnitude has been located yet.
 
+39. **[bug] `choked_mass_flux` seed probe near the dew line gives a false
+    choke (found 2026-11-29).**
+    - **Symptom.** In the adiabatic case of `example_vessel_blowdown_liquid`
+      ([examples.py](examples.py)), the orifice flow halves between two
+      samples (0.0154 → 0.0075 kg/s at t ≈ 1020–1050 s). At the same step
+      the reported choke-exit pressure jumps from 0.63·P to 0.94·P. The
+      vessel pressure and temperature curves kink there.
+    - **Reproduction.** Use the 1/8" orifice, `Cd_override=0.61`, in a 2"
+      Sch 80 nozzle, with reservoir inlet area. The gas is the 92.9/7.1
+      methane/ethane HEOS mix (T_cricondentherm = 207.8 K).
+      `chain_mdot_for_outlet_P` returns 0.01521 kg/s, choked at 9.15 bar,
+      from 14.50 bar / 208.2 K. From 14.22 bar / 207.2 K it returns
+      0.00751 kg/s, "choked" at 13.40 bar. The result is the same for any
+      `mdot_guess`.
+    - **Cause.** The directed bracket walk seeds its first probe at
+      `r* · P0`, with r* computed from the inlet's real-gas γ = cp/cv.
+      Here that is 1.46, so r* = 0.518 and the probe is at 7.37 bar.
+      - Near the dew line cp/cv overstates the isentropic exponent. The
+        exponent that governs the choke is n = ρa²/P, which is 1.31 here
+        (r* = 0.544).
+      - At 7.37 bar the isentrope lies just below `_single_phase_T_floor`
+        (175.1 K, the dew-table grid point plus margin), so
+        `_T_at_P_along_isentrope` raises `TwoPhaseIsentropeError` from that
+        seed evaluation.
+      - That error escapes `choked_mass_flux` at every trial flow above
+        ~0.0076 kg/s. `chain_mdot_for_outlet_P`'s feasibility bisection
+        (`_fanno_choke_mdot`) then reads the failures as a choke.
+      - The real throat, near 9 bar on the same isentrope, is
+        single-phase. The vessel's own isentrope reaches the dew line only
+        at 7.1 bar / 173 K.
+    - **Impact.** The choked flow is under-predicted, here by about 2×,
+      whenever the r*·P0 probe lands at or just below the single-phase
+      floor while the true throat is above it: a cold gas below its
+      cricondentherm, expanding toward the dew line. The adiabatic run's
+      time to reach the two-phase stop is overstated (34.8 min). The
+      pressure where it stops is not, because an adiabatic vessel follows
+      one isentrope whatever the flow rate. Runs that stay well above the
+      envelope are unaffected (the example's energy_balance and isothermal
+      cases).
+    - **Fix (proposed).**
+      - Seed r* from n = ρa²/P instead of cp/cv. The speed of sound at the
+        inlet is a free read.
+      - Treat a `TwoPhaseIsentropeError` at a probe as "this P is out of
+        scope" and walk upward toward P0, not out of the function. A Mach-1
+        point above the floor is still a valid choke. Raise only if no
+        sign change exists above the floor.
+      - Add a regression test built from the reproduction above to
+        `test_choke_below_cricondentherm` ([examples.py](examples.py)) or
+        to the `transient.py` self-tests.
+
 33. **✅** Line-number references in §1–§3 were replaced with function
     names.
 
@@ -646,10 +707,10 @@ What changed:
 
 Follow-ups:
 
-34. **[polish] GUI support.**
-    - The canvas cannot place a `Fitting` yet.
-    - The hand-built Crane valve and check-valve editor pages in [gui/widgets/fitting_editors.py](gui/widgets/fitting_editors.py) store only the resulting scalar K, so the correlation and its inputs are lost on save.
-    - Generating the editor form from the registry would fix both: `correlation_arguments()` gives the accepted and required params, and `KCorrelation.lengths` says which ones need a unit dropdown.
+34. **[polish] GUI support.** *Mostly done (2026-11-23):*
+    - The canvas has a **K-Fitting** node, and both single-fitting calculators have a "Correlation library" category.
+    - Both use `KCorrelationEditor` in [gui/widgets/fitting_editors.py](gui/widgets/fitting_editors.py), whose form is generated from the registry.
+    - **Still open:** the hand-built Crane valve and check-valve editor pages store only the resulting scalar K, so the correlation and its inputs are lost on save. Valves could move onto `KCorrelationEditor`. Check valves would need a sealing variant, because a generic `Fitting` never seals.
 
 35. **[gap] Tee split consistency check.**
     - A leg's K uses the user-assumed `branch_fraction`, and nothing compares it with the solved split.
@@ -670,6 +731,62 @@ Follow-ups:
 37. **[polish] Entrance / exit and other correlations.**
     - `entrance_*`, `exit_normal`, `contraction_round`, `diffuser_curved`, `helix` and `spiral` are not registered yet. Each is one `register_correlation` entry.
     - Entrances need a `reverse="exit_normal"` counterpart, plus a convention for the pipe diameter, because those functions take no diameter.
+
+---
+
+## 9. Transient vessel model (2026-11-24)
+
+What changed:
+- Added [transient.py](transient.py): lumped vessels and constant boundaries joined by quasi-steady chains of compressible components, with four thermal modes and a lumped wall. Also added [vessel_heat.py](vessel_heat.py) for the inside natural-convection coefficient. The design and validation are in [transient.md](transient.md).
+- Added `chain_mdot_for_outlet_P` in [compressible_flow.py](compressible_flow.py), the shared pressure-driven chain solve. It handles a choke anywhere in the chain, and `walk_edge_inverse` now uses it.
+
+Fixed alongside:
+
+38. **[bug] Choked multi-component inverse edge returned zero flow ✅ (2026-11-24).**
+    - A pressure-driven edge with more than one component (pipe + valve to atmosphere) raised "failed to bracket" in `_solve_mdot_for_outlet_P` whenever the back pressure was below the chain's choke-exit pressure. The edge then fell to the zero-flow penalty.
+    - The same thing happened to a single `Orifice` (or throated valve) whose choked outlet would be supersonic. `compressible_dA` raised a plain `RuntimeError` there, and now raises `ChokedFlowError`.
+    - Both now return the choked flow. Test: `_test_inverse_multi_component_choke`.
+
+Follow-ups:
+
+T1. **[gap] GUI workflow.** Start screen → composition → a new transient screen. It should reuse the chain editors from the network canvas and plot the results with pyqtgraph.
+
+T2. **[gap] Pipe hold-up.** Split long `Line_Segment`s into lumped-capacitance volumes: internal vessels joined by resistive chains. That covers pipeline blowdown and line-pack with the same machinery. `run()` already warns when a chain's volume exceeds 10 % of a vessel's.
+
+T3. **[gap] Vessels on a full network.** Vessels become time-varying P-spec nodes of a `Compressible_Network`, solved with warm starts at each right-hand-side evaluation.
+
+T4. **[gap] Wall model.** 1-D transient conduction through the wall: thick walls (Biot > 0.1) and composite cylinders, as HydDown does. Also fire heat loads.
+
+T5. **[gap] Valve ramps.** Fraction-open vs time. This is best done after the ISA-75 Cv valve model (R3).
+
+T6. **[gap] Fast transients.** A 1-D distributed solver, finite volume or method of characteristics, for ruptures and short blowdowns where the chain's acoustic time is not small (`run()` warns).
+
+T7. **[gap] Multiphase.**
+    - Two-phase vessel: partial phase equilibrium, per [Andreasen & Stegelmann](https://chemrxiv.org/engage/chemrxiv/article-details/68e679b75dd091524f6ba7e3).
+    - Homogeneous-equilibrium choked flow through the chain.
+    - Then mechanistic pipe-flow regimes.
+    - Today a vessel entering the envelope stops the run, and a chain exit inside it only warns.
+
+T8. **[gap] Filling heat transfer.** Filling is mixed convection. [Woodfield et al. 2007](https://www.jstage.jst.go.jp/article/jtst/2/2/2_2_180/_article) give a correlation in Re and Ra; take its form and constants from the paper itself before coding it. Until then, filling uses natural convection and `run()` warns.
+
+T9. **[polish] Stiff equalization tail.**
+    - Near equalization the quasi-steady flow law makes the ODEs stiff.
+    - RK23 then steps at the equalization time scale and oscillates. The linear band and enthalpy blend (`_LINEAR_DP_REL = 1e-2`, see [transient.md](transient.md)) keep the oscillation from mixing the vessels, but not completely.
+    - Two adiabatic vessels left running for 2000 s past equalization drift by about 1.5 K, and the run takes about 100 s.
+    - Proper fix: lock equalized nodes with an algebraic constraint. While |dP| is in the band, compute the flow that keeps dP/dt equal on both sides from the heat-transfer terms, instead of from the flow law; unlock when the drive returns.
+    - Alternative: an implicit integrator. That needs a right-hand side that survives wild trial states (BDF, Radau and LSODA all hit negative mass or 37 K gas on the fill test).
+
+T10. **[gap] Orientation-resolved inside coefficient on heads.**
+    - **Today.** `h_inner="calc"` applies one correlation over the whole inside area. That area includes the curved heads, because `Vessel.cylinder` takes it from `fluids.TANK`. The check in [transient.md](transient.md) § "Inside heat-transfer coefficient" shows this is adequate when both heads face the gas. On a 1 m methane sphere, splitting the area by orientation moves the average h by less than 2 %: the unstable bottom head and the stable top head cancel.
+    - **Proposal.** Split each head at a 45° slope:
+      - steep band: vertical plate over its own height;
+      - flat parts: horizontal plate ([`ht` `Nu_free_horizontal_plate`](https://ht.readthedocs.io/en/latest/ht.conv_free_immersed.html)), facing up or down, with stable or unstable chosen by the sign of T_w − T_gas;
+      - Q_in = Σ h_i·A_i·(T_w − T_gas).
+    - **Zone areas.** Take them from the head profile. By the 45° measure a 2:1 semi-elliptical head is 64 % flat and a hemispherical head 29 %.
+    - **When it pays:**
+      - a liquid level covering the bottom head: the gas then sees only the stable top head (low h) and the liquid surface (unstable, high h), and nothing guarantees they cancel;
+      - zoned wall temperatures (with T4), for example the top-head metal temperature for a minimum design metal temperature check.
+    - **Larger limitation, not addressed here:** gas stratification. Haque I1 measured 188 K at the bottom against 207 K at the top, which a single gas temperature cannot represent whatever h is.
 
 ---
 
