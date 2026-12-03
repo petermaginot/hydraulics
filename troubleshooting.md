@@ -94,9 +94,15 @@ edge-walk cache hits / misses.
 - **Low cache hit rate.**  Expected only during continuation stage
   changes (the cache is cleared per stage); otherwise hits should
   outnumber misses by 10x or more.
-- **The first solve in a new process is ~10 s slower.**  That is the
-  phase-envelope trace; it is cached on disk for the next process (see
-  README, `_build_phase_limits`).
+- **The first solve for a new gas is a few seconds slower.**  That is the
+  phase-envelope trace: ~2 s, or ~7 s when it falls back to another
+  equation of state ("Phase envelope: ... trace failed or timed out" is
+  printed).  It is
+  cached on disk for the next process (see README, `_build_phase_limits`).
+- **"No phase envelope could be traced" warning, and every solve is
+  slow.**  Neither tracer could produce an envelope for this composition,
+  so every PT flash runs unhinted (0.2–15 s each near the dew point).
+  Water in the mixture is the usual cause (improvements.md item 40).
 
 ### Compressible: "node(s) ... lie inside the two-phase envelope at the solution"
 
@@ -106,8 +112,9 @@ the solver deliberately lets trial states pass through the dome on the
 gas root (`_metastable_gas_inside_envelope`), so a solve can converge
 there; this warning is the check that catches it.  Raise the operating
 temperature or pressure margin, or treat that part of the system with a
-multiphase tool.  The envelope is traced with HEOS whatever the working
-backend, so states within a few percent of the dew curve are judgement
+multiphase tool.  The envelope is traced on the working backend's own
+EOS where it can be (HEOS, PR or SRK), and on another EOS if that trace
+fails, so states within a few percent of the dew curve are judgement
 calls.
 
 ### Compressible: "edge(s) could not be re-walked at the converged state"

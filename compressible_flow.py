@@ -69,7 +69,8 @@ viscosity_LGE(T, mol_wt, density)
     (e.g. Peng-Robinson).
 
 _build_phase_limits(AS)
-    Build the phase envelope on a scratch AbstractState and return
+    Trace the phase envelope in a child process (HEOS, falling back to
+    Peng-Robinson) and return
     (T_cricondentherm, P_cricondenbar, T_critical, P_critical).
 
 _safe_update_PT(AS, P, T, ...)
@@ -129,6 +130,8 @@ import csv
 import json
 import math
 import os
+import subprocess
+import sys
 import warnings
 import numpy as np
 from fluids.friction import friction_factor as fluids_friction_factor
@@ -1871,36 +1874,55 @@ def _build_phase_limits(AS, verbose=False):
     The increase in calculation speed is very helpful when you need to perform thousands of abstract state updates to iterate over a 
     segment or iterate to solve for flow rate.
 
-    This function builds the phase envelope on a temporary abstract state so the working abstract state's internal
-    solver state is not corrupted.  CoolProp's build_phase_envelope leaves the AbstractState at the last envelope point it visited; subsequent update()
-    calls on the same object then fail unpredictably.
+    How the envelope is traced (improvements.md item 40).  On CoolProp
+    8.0.0 the HEOS tracer either finishes in well under a second or never
+    finishes: about a third of random six-component pipeline gases ran
+    past 60 s with no end in sight.  A call stuck inside CoolProp's C++ code
+    cannot be interrupted in-process, so each trace runs in a child process
+    (phase_envelope_worker.py) that is killed when its budget runs out
+    (_TRACE_TIMEOUT_S).  The trace uses AS's own equation of state first,
+    so the phase hints match the EOS doing the flashes (see _trace_order):
+      - HEOS state: HEOS (2 s budget; successful traces take <= 0.2 s),
+        then Peng-Robinson (10 s; an 11-component gas took 3.9 s) if HEOS
+        fails, times out, or gives an implausible envelope.  PR traced every
+        dry gas tested and agrees with HEOS to ~1.5 K on the cricondentherm
+        and ~1 % on the cricondenbar, well inside _ENVELOPE_MARGIN.
+      - PR or SRK state: its own backend (10 s; ~0.5 s for a six-component
+        gas), then HEOS if that fails (PR fails for N2/O2, for example).
+        An envelope from another EOS beats none: without one every flash
+        runs unhinted.  SRK's lower dew branch sits ~6 % below HEOS's, PR's
+        ~6 % above.
+    The scratch process also keeps the envelope trace away from AS itself:
+    build_phase_envelope leaves an AbstractState at the last envelope point
+    it visited (reported to break later update() calls on CoolProp 7.x).
 
-    The envelope tracer is fragile (some HEOS mixtures and the PR backend can
-    fail to converge), so the critical-point query is wrapped separately.  When
-    the envelope fails but the critical point succeeds, returns
-    (None, None, T_critical, P_critical) -- callers can still use the critical
-    point as a coarser phase hint via _safe_update_PT.
+    The mixture critical point is not queried.  For mixtures CoolProp's
+    critical-point solver took 2-36 s (over 150 s for one 11-component gas,
+    the original item 40 stall) and almost always failed ("found N critical
+    points").  Its only use was choosing iphase_supercritical over
+    iphase_supercritical_gas above the cricondentherm, and both hints give
+    identical densities there.  Pure fluids still get their critical point,
+    which is a constant lookup.
 
-    Returns (None, None, None, None) only when both queries fail.
+    If no envelope can be traced (water in the mixture is the usual cause),
+    the four limits are (None, None, None, None) for a mixture and every PT
+    flash runs unhinted, which can take 0.2-15 s per flash near the dew
+    point.  A UserWarning says so, once per composition per process.
 
-    Results are memoized on (component names, mole fractions): the envelope
-    depends on nothing else (it is always traced on a scratch HEOS state,
-    whatever AS's backend), and a trace costs ~10+ s for a typical
-    multicomponent gas.  Without the cache every Network.solve(), GUI
-    re-run, and self-test rebuilt the same envelope from scratch.
-
-    The memo is also persisted to disk (see _phase_limits_cache_path), so
-    a fresh process -- a script run, a GUI launch, a batch job -- reuses
-    the envelope of any composition it has traced before.  The disk key
-    includes the CoolProp version, since an upgrade can change the HEOS
-    mixture parameters.  All-None results are stored too: a failed trace
-    is just as deterministic, and just as slow, as a successful one.
+    Results are memoized on (component names, mole fractions) and persisted
+    to disk (see _phase_limits_cache_path), so a fresh process -- a script
+    run, a GUI launch, a batch job -- reuses the result for any composition
+    seen before.  The key includes the CoolProp version, since an upgrade
+    can change the mixture parameters.  Failed and timed-out traces are
+    cached too, so their cost is paid once.
 
     Besides the four limits, the traced envelope itself is kept (in memory
     and on disk) as a per-temperature table of its pressure crossings --
     see _dew_bounds.  _safe_update_PT uses it to phase-hint, or refuse,
     states below the cricondentherm, which the four limits alone cannot
     classify.
+
+    verbose=True prints a progress line while an uncached trace runs.
     """
     key = _phase_limits_key(AS)
     if key in _PHASE_LIMITS_CACHE:
@@ -1908,40 +1930,131 @@ def _build_phase_limits(AS, verbose=False):
     on_disk = _load_phase_limits_from_disk()
     if key in on_disk:
         limits, envelope = on_disk[key]
-        _PHASE_LIMITS_CACHE[key] = limits
-        if envelope is not None:
-            _DEW_TABLES[key] = _dew_table(*envelope)
+        _memoize_phase_limits(AS, key, limits, envelope)
         return limits
 
-    AS_tmp = AbstractState("HEOS", "&".join(AS.fluid_names()))
-    AS_tmp.set_mole_fractions(list(AS.get_mole_fractions()))
+    names = AS.fluid_names()
+    x = [float(v) for v in AS.get_mole_fractions()]
     if verbose:
-        msg = str('Building phase limits - this can take a while')
-        print(msg, end='\r')
-    envelope = None
-    try:
-        AS_tmp.build_phase_envelope("")
-        PE = AS_tmp.get_phase_envelope_data()
-        T_cric = max(PE.T)
-        P_bar  = max(PE.p)
-        envelope = ([float(x) for x in PE.T], [float(x) for x in PE.p])
-    except Exception:
-        T_cric, P_bar = None, None
-
-    try:
-        T_c = AS_tmp.T_critical()
-        P_c = AS_tmp.p_critical()
-    except Exception:
-        T_c, P_c = None, None
-
+        msg = "Tracing phase envelope ..."
+        print(msg, end="\r", flush=True)
+    order = _trace_order(AS)
+    envelope = backend = None
+    for i, b in enumerate(order):
+        if i > 0:
+            print(f"Phase envelope: {order[i - 1]} trace failed or timed out; "
+                  f"falling back to {b}.")
+        envelope = _trace_envelope_isolated(names, x, b, _TRACE_TIMEOUT_S[b])
+        if envelope is not None:
+            backend = b
+            break
     if verbose:
-        print(f" "*len(msg), end="\r")
+        print(" " * len(msg), end="\r")
 
-    _PHASE_LIMITS_CACHE[key] = (T_cric, P_bar, T_c, P_c)
+    T_cric = max(envelope[0]) if envelope else None
+    P_bar = max(envelope[1]) if envelope else None
+    T_c = P_c = None
+    if len(names) == 1:
+        AS_tmp = AbstractState(order[0], names[0])
+        T_c, P_c = AS_tmp.T_critical(), AS_tmp.p_critical()
+
+    limits = (T_cric, P_bar, T_c, P_c)
+    _memoize_phase_limits(AS, key, limits, envelope)
+    _save_phase_limits_to_disk(key, limits, envelope, backend)
+    return limits
+
+
+# Per-trace time budgets for _build_phase_limits [s], by backend.  Each
+# counts only the envelope trace, not the child process's ~2 s CoolProp
+# import.  HEOS either finishes in <= 0.2 s or never (item 40), so its
+# budget is short; the cubic tracers are slower but have always finished.
+_TRACE_TIMEOUT_S = {"HEOS": 2.0, "PR": 10.0, "SRK": 10.0}
+
+# AbstractState.backend_name() -> CoolProp backend string.
+_BACKEND_CODES = {
+    "HelmholtzEOSBackend": "HEOS",
+    "HelmholtzEOSMixtureBackend": "HEOS",
+    "PengRobinsonBackend": "PR",
+    "SRKBackend": "SRK",
+}
+
+
+def _trace_order(AS):
+    """Backends to try, in order, when tracing AS's phase envelope: AS's own
+    first, so the hints match the EOS doing the flashes, then one fallback.
+    HEOS (and any backend not listed in _BACKEND_CODES) -> ("HEOS", "PR");
+    PR -> ("PR", "HEOS"); SRK -> ("SRK", "HEOS")."""
+    own = _BACKEND_CODES.get(AS.backend_name(), "HEOS")
+    return ("HEOS", "PR") if own == "HEOS" else (own, "HEOS")
+
+_ENVELOPE_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "phase_envelope_worker.py")
+
+
+def _trace_envelope_isolated(names, x, backend, timeout):
+    """Trace the phase envelope of (names, x) on `backend` in a child process.
+
+    Returns (T_list, P_list) [K, Pa], or None when the trace fails, runs
+    past `timeout` seconds (the child is then killed), or gives an
+    implausible envelope (see _plausible_envelope).  The timeout starts once
+    the child has imported CoolProp and printed "ready", so the import time
+    is not charged to the trace.  See phase_envelope_worker.py for the
+    protocol.
+    """
+    proc = subprocess.Popen(
+        [sys.executable, _ENVELOPE_WORKER],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+    )
+    try:
+        if proc.stdout.readline().strip() != "ready":
+            return None                       # child died during import
+        job = json.dumps({"backend": backend, "names": "&".join(names), "x": x})
+        out, _ = proc.communicate(job, timeout=timeout)
+        result = json.loads(out.strip().splitlines()[-1])
+    except subprocess.TimeoutExpired:
+        return None
+    except (ValueError, IndexError, OSError):
+        return None                           # garbled or missing reply
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if not result.get("ok"):
+        return None
+    T, p = result["T"], result["p"]
+    return (T, p) if _plausible_envelope(T, p) else None
+
+
+def _plausible_envelope(T, p):
+    """Reject envelopes the tracer returns that are clearly not physical.
+    Seen on Peng-Robinson: a 5-point "envelope" with a 0 MPa cricondenbar for
+    a gas with 150 ppm water, and a 15 000 MPa cricondenbar for an H2/CO
+    gas.  Real traces here have 50-220 points and cricondenbars of
+    3-75 MPa."""
+    return len(T) >= 20 and 1e5 <= max(p) <= 1e8
+
+
+def _memoize_phase_limits(AS, key, limits, envelope):
+    """Store one composition's result in the in-process memo and dew table.
+    Warns, once per composition per process, when no envelope is
+    available, because every flash for that composition then runs
+    unhinted."""
+    _PHASE_LIMITS_CACHE[key] = limits
     if envelope is not None:
-        _DEW_TABLES[key] = _dew_table(*envelope)
-    _save_phase_limits_to_disk(key, (T_cric, P_bar, T_c, P_c), envelope)
-    return T_cric, P_bar, T_c, P_c
+        _DEW_TABLES[key] = _dew_table(*envelope, pure=len(AS.fluid_names()) == 1)
+        return
+    names = AS.fluid_names()
+    if len(names) == 1:
+        return            # pure fluid: the critical point is enough to hint
+    msg = (f"No phase envelope could be traced for {'&'.join(names)}, so "
+           f"every PT flash for this gas runs without a phase hint. "
+           f"Calculations will be much slower (0.2-15 s per flash near the "
+           f"dew point) and a state near the dew line may come back two-phase.")
+    if any(n.lower() == "water" for n in names):
+        msg += (" Water in the mixture is the likely cause: CoolProp's "
+                "envelope tracers fail for gases containing water.")
+    warnings.warn(msg, stacklevel=3)
 
 
 # Memo for _build_phase_limits, keyed by _phase_limits_key().
@@ -1955,12 +2068,15 @@ _COOLPROP_VERSION = CP.get_global_param_string("version")
 
 def _phase_limits_key(AS):
     """Cache key for _build_phase_limits: cache format version, CoolProp
-    version, the HEOS backend the envelope is always traced on, component
-    names, and mole fractions rounded to 1e-12.  A string so it doubles as
-    a JSON key.  Also computed by _dew_bounds on every flash below the
-    cricondentherm (~1 us)."""
+    version, the tracing order for AS's backend (_trace_order: "HEOS>PR",
+    "PR>HEOS" or "SRK>HEOS"), component names, and mole fractions rounded
+    to 1e-12.  The same gas on HEOS and on SRK therefore gets two entries,
+    each traced on its own EOS.  A string so it doubles as a JSON key.  Also
+    computed by _dew_bounds on every flash below the cricondentherm (a few
+    us).  v3: item 40 changes (child-process traces, no mixture critical
+    point)."""
     fractions = ",".join(repr(round(x, 12)) for x in AS.get_mole_fractions())
-    return (f"v2|CoolProp {_COOLPROP_VERSION}|HEOS|"
+    return (f"v3|CoolProp {_COOLPROP_VERSION}|{'>'.join(_trace_order(AS))}|"
             f"{'&'.join(AS.fluid_names())}|{fractions}")
 
 
@@ -1976,7 +2092,7 @@ _DEW_TABLE_POINTS = 500
 _ENVELOPE_MARGIN = 0.05
 
 
-def _dew_table(T_pts, P_pts):
+def _dew_table(T_pts, P_pts, pure=False):
     """Tabulate the traced phase envelope as pressure crossings vs. T.
 
     CoolProp traces the envelope as one polyline in (T, P): up the dew
@@ -1987,37 +2103,57 @@ def _dew_table(T_pts, P_pts):
     the mixture is two-phase; below P_low it is gas; above P_high it is
     dense / liquid.
 
-    Colder than the start of the traced dew branch (~140 K for a pipeline
-    gas) only the bubble branch is crossed: the dew pressure there is
-    below the trace's ~100 Pa starting pressure, so everything below the
-    bubble pressure counts as two-phase and P_low is tabulated as 0.
+    Which branch a crossing lies on follows from its position along the
+    polyline: segments before the cricondentherm point (the hottest traced
+    point) are the lower dew branch; segments after it are the upper
+    (retrograde dew, then bubble) branch.  Where only one branch is crossed:
+      - upper only: colder than the start of the traced dew branch (~140 K
+        for a pipeline gas), whose dew pressure is below the trace's ~100 Pa
+        starting pressure.  Everything below the bubble pressure counts as
+        two-phase, so P_low is tabulated as 0.
+      - lower only: colder than where the tracer stopped on the bubble
+        branch.  The Peng-Robinson tracer often stops early (for one
+        pipeline gas at 183.5 K / 0.1 bar, while its dew branch starts at
+        136 K).
+        The bubble pressure is unknown, so P_high is tabulated as inf:
+        states above P_low are two-phase as far as the table can tell, and
+        never get a liquid hint.  (Before this was split out, a lone dew
+        crossing was taken for the bubble branch, and a gas at 1 bar /
+        155 K was hinted liquid -- improvements.md item 40.)
+    Pure fluids (pure=True): dew and bubble coincide, so every crossing is
+    the saturation pressure and P_low = P_high = P_sat, however many
+    crossings the trace gives at that temperature.
 
     Returns (T0, dT, P_low, P_high): a uniform grid from the coldest traced
-    point to the cricondentherm, with P_low[i] / P_high[i] the smallest /
-    largest crossing at T0 + i*dT (log-pressure interpolation along each
-    polyline segment), P_low[i] = 0 where only one crossing exists, or
-    None where there are none.
+    point to the cricondentherm, with P_low[i] / P_high[i] the lower / upper
+    crossing at T0 + i*dT (log-pressure interpolation along each polyline
+    segment), 0 / inf where that branch is not crossed, or None where
+    neither is.
     """
     T_arr = np.asarray(T_pts, dtype=float)
     lnP = np.log(np.asarray(P_pts, dtype=float))
     T0, T1 = float(T_arr.min()), float(T_arr.max())
     dT = (T1 - T0) / (_DEW_TABLE_POINTS - 1)
     Ta, Tb = T_arr[:-1], T_arr[1:]
+    upper_seg = np.arange(len(Ta)) >= int(T_arr.argmax())
     P_low, P_high = [], []
     for i in range(_DEW_TABLE_POINTS):
         T = T0 + i * dT
         on_seg = ((Ta - T) * (Tb - T) <= 0.0) & (Ta != Tb)
         f = (T - Ta[on_seg]) / (Tb[on_seg] - Ta[on_seg])
         crossings = np.exp(lnP[:-1][on_seg] + f * (lnP[1:][on_seg] - lnP[:-1][on_seg]))
-        if len(crossings) >= 2:
-            P_low.append(float(crossings.min()))
-            P_high.append(float(crossings.max()))
-        elif len(crossings) == 1:
-            P_low.append(0.0)
-            P_high.append(float(crossings[0]))
-        else:
+        lower = crossings[~upper_seg[on_seg]]
+        upper = crossings[upper_seg[on_seg]]
+        if len(crossings) == 0:
             P_low.append(None)
             P_high.append(None)
+        elif pure:
+            P_sat = float(crossings.min())
+            P_low.append(P_sat)
+            P_high.append(P_sat)
+        else:
+            P_low.append(float(lower.min()) if len(lower) else 0.0)
+            P_high.append(float(upper.max()) if len(upper) else math.inf)
     return T0, dT, P_low, P_high
 
 
@@ -2077,8 +2213,9 @@ def _dew_bounds(AS, T):
     if P_low[i] is None or P_low[i + 1] is None:
         return None
     f = k - i
-    return (P_low[i] + f * (P_low[i + 1] - P_low[i]),
-            P_high[i] + f * (P_high[i + 1] - P_high[i]))
+    hi0, hi1 = P_high[i], P_high[i + 1]
+    P_hi = math.inf if math.inf in (hi0, hi1) else hi0 + f * (hi1 - hi0)
+    return (P_low[i] + f * (P_low[i + 1] - P_low[i]), P_hi)
 
 
 def _single_phase_T_floor(AS, P):
@@ -2124,16 +2261,9 @@ def _load_phase_limits_from_disk():
     (T_cric, P_bar, T_c, P_c) and envelope = (T_list, P_list) or None.  A
     missing or unreadable file is an empty cache, never an error -- the
     cache is only an optimization.  Entries in any older format are
-    skipped (their keys lack the current "v2|" prefix anyway)."""
-    try:
-        with open(_phase_limits_cache_path(), encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
+    skipped (their keys lack the current "v3|" prefix anyway)."""
     out = {}
-    for k, v in data.items():
+    for k, v in _read_phase_limits_file().items():
         if not (isinstance(v, dict) and isinstance(v.get("limits"), list)
                 and len(v["limits"]) == 4):
             continue
@@ -2143,24 +2273,32 @@ def _load_phase_limits_from_disk():
     return out
 
 
-def _save_phase_limits_to_disk(key, limits, envelope):
+def _read_phase_limits_file():
+    """The on-disk cache file as a raw dict; {} if missing or unreadable."""
+    try:
+        with open(_phase_limits_cache_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_phase_limits_to_disk(key, limits, envelope, backend=None):
     """Add one entry to the on-disk cache.  Re-reads the file first so
-    entries written by other processes are kept, and writes via a temp
-    file + os.replace so a concurrent reader never sees a partial file.
-    Any failure (read-only home, permissions, ...) is silently ignored."""
+    entries written by other processes are kept (as stored, older formats
+    included), and writes via a temp file + os.replace so a concurrent
+    reader never sees a partial file.  `backend` ("HEOS", "PR" or None)
+    records which tracer produced the envelope, for diagnosis only.  Any
+    failure (read-only home, permissions, ...) is silently ignored."""
     path = _phase_limits_cache_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        data = {
-            k: {"limits": list(lim),
-                "envelope": None if env is None else
-                {"T": list(env[0]), "p": list(env[1])}}
-            for k, (lim, env) in _load_phase_limits_from_disk().items()
-        }
+        data = _read_phase_limits_file()
         data[key] = {
             "limits": [None if x is None else float(x) for x in limits],
             "envelope": None if envelope is None else
             {"T": list(envelope[0]), "p": list(envelope[1])},
+            "backend": backend,
         }
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -2212,8 +2350,8 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
     RuntimeError a failed flash raises -- this module is single-phase only
     -- except during network iterations, which get the metastable gas root
     instead (see _metastable_gas_inside_envelope).  The envelope is traced
-    on HEOS whatever AS's backend; the margin absorbs the few-percent
-    difference.
+    on AS's own EOS where possible and on another if that trace fails (see
+    _trace_order); the margin absorbs the few-percent difference.
 
     The two trailing fallback rules apply only when T_cricondentherm /
     P_cricondenbar are unavailable (e.g. the envelope tracer failed for the

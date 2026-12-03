@@ -548,7 +548,8 @@ Consequences for the workarounds:
   `T_critical = P_critical = None` for the Karnes gas and for a plain
   95/5 methane/ethane HEOS mixture, so this is the HEOS mixture
   critical-point query failing generally, not a PR issue. Harmless while
-  the cricondentherm and cricondenbar are available.
+  the cricondentherm and cricondenbar are available. No longer queried
+  for mixtures (item 40).
 
 **Open: 8.0.0 two-phase flash regression in the water-dropout example**
 (`composition.test_define_combination`).  The combined stream is 42 mol%
@@ -560,6 +561,17 @@ converge, the new flash gives ~10 % lower gas water content (e.g.
 21.2 vs 23.7 lb/MMscf at 960 psig).  Not yet checked against a
 reference chart, and not reported upstream.  The hydraulics solvers
 are unaffected (they never use an unhinted two-phase flash).
+
+40. **[bug] `_build_phase_limits` could block for minutes on CoolProp 8.0.0 ✅ (2026-11-30).**
+    - Two separate causes, each found by timing one query per process:
+      - **Mixture `T_critical()`** took 2–36 s and almost always failed. On an 11-component injection gas with 147 ppm water it ran over 150 s. That caused the original ~10-min stall on that gas. Its envelope trace, with or without water, fails in 0.01 s. An earlier note that it hung was a measurement error: unflushed output was lost when the probe was killed.
+      - **The HEOS envelope trace** never finished (> 60–120 s) on 7 of 20 random six-component pipeline gases (CLAUDE.md test ranges). It takes ≤ 0.2 s when it works.
+    - Fix: each trace now runs in a child process (`phase_envelope_worker.py`) that is killed when its budget runs out. A HEOS state is traced on HEOS (2 s), then on Peng-Robinson (10 s) if HEOS fails. PR traced all 20 random gases in 0.5–0.6 s and agrees with HEOS to ~1.5 K on the cricondentherm and ~1 % on the cricondenbar. A PR or SRK state is traced on its own EOS first (10 s), then HEOS, so the hints match the EOS doing the flashes. SRK's lower dew branch sits ~6 % below HEOS's; PR's ~6 % above. Implausible traces are rejected, such as PR's 5-point envelope for a wet gas. The mixture critical point is no longer queried: above the cricondentherm the `supercritical` and `supercritical_gas` hints give identical densities (5–30 MPa, HEOS and PR). Pure fluids still get theirs.
+    - When no envelope can be traced (water in the mixture is the usual cause), `_build_phase_limits` warns once per composition that flashes run unhinted (0.2–15 s each near the dew point).
+    - Cache key `v2` → `v3|…|<trace order>|…` (`HEOS>PR`, `PR>HEOS` or `SRK>HEOS`), so stale all-None entries are re-traced. Each disk entry now records the backend that traced it.
+    - Latent bug found along the way: `_dew_table` took any single envelope crossing for the bubble branch. Tracers often stop partway down the bubble branch: PR at 184 K for the self-test gas, HEOS at 186 K for `example_composition.csv`. Below that point the lone crossing is the *dew* pressure, so ordinary gas states were hinted **liquid**: a 1-bar gas at 155 K, or anything above 105 Pa at 141–186 K. The resulting liquid root stalled `_test_inverse_relief_from_junction`. Crossings are now classified by position along the polyline (before / after the cricondentherm). Below a truncated bubble branch, P_high is `inf`, so dense states are refused rather than liquid-hinted. Pure fluids get P_low = P_high = P_sat. Test: `_test_dew_table_branches`.
+    - Remaining limits of a short trace (cryogenic only): below where the bubble branch stops (~185 K), dense states are refused instead of liquid-hinted. Below the coldest traced point (136 K for PR on the self-test gas, vs 70 K for HEOS), flashes run unhinted (~0.15 s each).
+    - Tests: `_test_phase_limits_hang_guard` (HEOS timeout → PR; water warning; an SRK state traced on SRK). A first-time trace now costs ~2 s (child-process CoolProp import), or ~7 s when HEOS times out.
 
 ---
 

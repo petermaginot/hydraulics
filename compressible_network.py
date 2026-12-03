@@ -2961,6 +2961,110 @@ def _test_phase_limits_disk_cache():
     assert t_disk < 1.0
 
 
+def _test_dew_table_branches():
+    """improvements.md item 40: _dew_table must tell the dew branch from the
+    bubble branch by position along the traced polyline, not by how many
+    crossings there are.  The polyline below is a mixture envelope whose
+    bubble branch stops early, as Peng-Robinson traces often do: dew branch
+    100 K / 100 Pa -> cricondentherm 250 K / 50 bar, then the bubble branch
+    back down to 180 K / 1 bar.  At 150 K only the dew branch is crossed;
+    the old rule took that lone crossing for the bubble pressure and
+    hinted a 1-bar gas there as liquid.  A pure fluid's lone crossing is the
+    saturation pressure on both sides."""
+    import math as _math
+    import compressible_flow as cf
+
+    T = [100.0, 150.0, 200.0, 250.0, 220.0, 180.0]
+    P = [100.0, 1e4, 1e5, 5e6, 3e6, 1e5]
+    T0, dT, P_low, P_high = cf._dew_table(T, P)
+    i150 = round((150.0 - T0) / dT)
+    i210 = round((210.0 - T0) / dT)
+    print(f"[dew-table] 150 K: ({P_low[i150]:.4g}, {P_high[i150]}) Pa; "
+          f"210 K: ({P_low[i210]:.4g}, {P_high[i210]:.4g}) Pa")
+    assert abs(P_low[i150] - 1e4) / 1e4 < 0.05 and P_high[i150] == _math.inf
+    assert 2e5 < P_low[i210] < 3e5 and 1e6 < P_high[i210] < 2e6
+
+    T0, dT, P_low, P_high = cf._dew_table([100.0, 150.0, 190.0], [1e4, 1e5, 4e6], pure=True)
+    i150 = round((150.0 - T0) / dT)
+    assert P_low[i150] == P_high[i150] and abs(P_low[i150] - 1e5) / 1e5 < 0.05
+
+
+def _test_phase_limits_hang_guard():
+    """improvements.md item 40: _build_phase_limits must return in bounded
+    time even when CoolProp's HEOS envelope tracer never finishes.
+
+    Gas A is a random pipeline gas (CLAUDE.md test ranges) on which the
+    CoolProp 8.0.0 HEOS tracer runs indefinitely.  It must come back within
+    a few seconds with a Peng-Robinson envelope (cricondentherm ~223 K) and
+    no mixture critical point.  Gas B carries 150 ppm water, for which no
+    tracer gives a usable envelope.  It must come back quickly with
+    all-None limits and one UserWarning that names water as the cause.
+    Gas A built on SRK must be traced on SRK, not HEOS: its own
+    cricondentherm (~223.6 K) differs from PR's (~222.9 K), and the disk
+    entry records the backend."""
+    import tempfile
+    import time as _time
+    import warnings as _warnings
+    from CoolProp.CoolProp import AbstractState
+    import compressible_flow as cf
+
+    def gas(names, x, backend="HEOS"):
+        AS = AbstractState(backend, "&".join(names))
+        AS.set_mole_fractions(x)
+        return AS
+
+    names_A = ["Methane", "Ethane", "Propane", "n-Butane", "CarbonDioxide", "Nitrogen"]
+    x_A = [0.90566, 0.060697, 0.019059, 0.000306, 0.004507, 0.00977]
+    gas_A = gas(names_A, x_A)
+    gas_A_srk = gas(names_A, x_A, "SRK")
+    gas_B = gas(["Methane", "Ethane", "Nitrogen", "Water"],
+                [0.93985, 0.05, 0.01, 0.00015])
+    saved_env = os.environ.get("HYDRAULICS_CACHE_DIR")
+    saved_memo = dict(cf._PHASE_LIMITS_CACHE)
+    saved_tables = dict(cf._DEW_TABLES)
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["HYDRAULICS_CACHE_DIR"] = tmp
+        try:
+            cf._PHASE_LIMITS_CACHE.clear()
+            t0 = _time.perf_counter()
+            lim_A = cf._build_phase_limits(gas_A)
+            t_A = _time.perf_counter() - t0
+            with _warnings.catch_warnings(record=True) as caught:
+                _warnings.simplefilter("always")
+                t0 = _time.perf_counter()
+                lim_B = cf._build_phase_limits(gas_B)
+                t_B = _time.perf_counter() - t0
+                cf._build_phase_limits(gas_B)     # memoized: no 2nd warning
+            t0 = _time.perf_counter()
+            lim_srk = cf._build_phase_limits(gas_A_srk)
+            t_srk = _time.perf_counter() - t0
+            disk = cf._read_phase_limits_file()
+            backend_A = disk[cf._phase_limits_key(gas_A)]["backend"]
+            backend_srk = disk[cf._phase_limits_key(gas_A_srk)]["backend"]
+        finally:
+            if saved_env is None:
+                os.environ.pop("HYDRAULICS_CACHE_DIR", None)
+            else:
+                os.environ["HYDRAULICS_CACHE_DIR"] = saved_env
+            cf._PHASE_LIMITS_CACHE.clear()
+            cf._PHASE_LIMITS_CACHE.update(saved_memo)
+            cf._DEW_TABLES.clear()
+            cf._DEW_TABLES.update(saved_tables)
+    water_warnings = [w for w in caught if issubclass(w.category, UserWarning)
+                      and "Water in the mixture" in str(w.message)]
+    print(f"[phase-limits-hang-guard] gas A {t_A:.1f} s ({backend_A}), "
+          f"limits = {lim_A}; gas B (water) {t_B:.1f} s, limits = {lim_B}, "
+          f"{len(water_warnings)} warning(s); gas A on SRK {t_srk:.1f} s "
+          f"({backend_srk}), T_cric = {lim_srk[0]:.2f} K")
+    assert t_A < 20.0 and t_B < 20.0 and t_srk < 20.0
+    assert lim_A[0] is not None and abs(lim_A[0] - 223.0) < 3.0
+    assert lim_A[2] is None and lim_A[3] is None
+    assert backend_A == "PR"          # HEOS timed out, PR fallback
+    assert lim_B == (None, None, None, None)
+    assert len(water_warnings) == 1
+    assert backend_srk == "SRK" and abs(lim_srk[0] - lim_A[0]) > 0.3
+
+
 def _test_phase_hint_below_cricondentherm():
     """Below the cricondentherm _safe_update_PT classifies every state from
     the traced envelope instead of leaving CoolProp to search for the
@@ -3015,7 +3119,11 @@ def _test_phase_hint_below_cricondentherm():
     assert _inside_envelope(AS, 1.5 * P_low, T)
 
     # Dense / liquid side of a cold isotherm: hinted, fast, liquid density.
-    T_cold = 0.6 * T_cric
+    # 0.8 * T_cric (~196 K): this PR gas's envelope is traced on PR, whose
+    # bubble branch stops at ~184 K; colder than that the bubble pressure is
+    # unknown and dense states are refused rather than liquid-hinted
+    # (_dew_table, improvements.md item 40).
+    T_cold = 0.8 * T_cric
     _P_lo_cold, P_bubble = _dew_bounds(AS, T_cold)
     P_liq = min(2.0 * P_bubble, 0.9 * P_bar)
     t0 = _time.perf_counter()
@@ -3283,6 +3391,8 @@ if __name__ == "__main__":
     _test_continuation_always()
     print()
     _test_phase_limits_disk_cache()
+    _test_dew_table_branches()
+    _test_phase_limits_hang_guard()
     print()
     _test_phase_hint_below_cricondentherm()
     print()
