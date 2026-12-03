@@ -37,7 +37,7 @@ are in git history; the current behaviour is documented in
 | R12 follow-on | polish | Coarse single-slice profiles near Fanno choke still exhaust split depth |
 | R5.8 / R5.9 | gap | Loop-flow formulation / parallel walks (probably unnecessary now) |
 | §5 follow-ups 4, 5 | bug | Dead-leg junction T; two save files use gas units in incompressible networks |
-| §6 | bug | CoolProp 8.0.0 two-phase flash regression in the water-dropout example |
+| §6 | bug | CoolProp 8.1.0, gases with water: PR / SRK choke flow is slow, and HEOS flashes fail at some cold temperatures |
 | 29 | gap | Kinetic energy dropped in node balances |
 | 30 | decision | `_area_match` between components is lossless |
 | 31 | gap | Forward-walk choke of plain K fittings is a generic failure |
@@ -551,16 +551,129 @@ Consequences for the workarounds:
   the cricondentherm and cricondenbar are available. No longer queried
   for mixtures (item 40).
 
-**Open: 8.0.0 two-phase flash regression in the water-dropout example**
+**✅ Fixed in CoolProp 8.1.0: 8.0.0 two-phase flash regression in the water-dropout example**
 (`composition.test_define_combination`).  The combined stream is 42 mol%
 water at 288.7 K; 8.0.0's default flash reports it as single-phase gas
 at 350–385 psig while the neighbouring pressures are two-phase.  With
 `CP.set_config_int(CP.MIXTURE_STABILITY_ALGORITHM, 0)` (legacy flash)
 all rows are two-phase and reproduce the 7.2.0 values.  Where both
 converge, the new flash gives ~10 % lower gas water content (e.g.
-21.2 vs 23.7 lb/MMscf at 960 psig).  Not yet checked against a
-reference chart, and not reported upstream.  The hydraulics solvers
-are unaffected (they never use an unhinted two-phase flash).
+21.2 vs 23.7 lb/MMscf at 960 psig).  On 8.1.0
+every row is two-phase (40.34 lb/MMscf at 350 psig) and the other rows
+are unchanged.  At six conditions (50 and 60 °F; 150, 500 and 1000 psig)
+a separate fugacity solve agreed within 0.4 % with the 8.0.0 default
+flash, not the legacy one.  Not yet checked against a reference chart.
+
+### CoolProp 8.0.0 → 8.1.0 upgrade (2026-12-03)
+
+Sources: [release notes](https://github.com/CoolProp/CoolProp/releases/tag/v8.1.0)
+and [changelog](https://coolprop.org/coolprop/changelog.html).  Both
+versions were measured on the same machine.
+
+**The answers agree.**  Every self-test, textbook test and example was run
+on both versions.  Each difference has a known cause:
+
+| What changed | Cause |
+|---|---|
+| HEOS viscosity is about 1 % lower. Outlet pressure of a 10,000 ft test pipe moves 0.001 % | New methane viscosity formula (pure methane −0.98 %), and a new nitrogen one |
+| Nitrogen vessel test moves 0.1–0.2 K | New nitrogen viscosity and heat conduction. With both held fixed, the versions match |
+| Crane 4-21 coke oven gas: gamma 1.3506 → 1.3509 | New hydrogen mixing data |
+| Water example at 350–380 psig | A CoolProp bug that is now fixed (see above) |
+| Choke flow with 100 ppm water moves up to 0.02 % | 8.1.0 finds a little water condensing at the throat. 8.0.0 missed it |
+
+PR and SRK answers for dry gases did not change.
+
+**Run times.**
+
+| | 8.0.0 | 8.1.0 |
+|---|---|---|
+| `python transient.py` | 33.7 s | 24.4 s |
+| `examples.py`, every function | 207 s | 151 s |
+| `python compressible_network.py` (mostly PR) | 19.2 s | 20.1 s |
+| `python textbook_test_functions.py` | 9.2 s | 11.3 s (one envelope trace now fails, see below) |
+| HEOS flash with no hint, example gas, 270 K and up (median) | 31 ms | 0.2 ms |
+| Small network, HEOS, dry gas | 12–18 s | 10–16 s |
+| Small network, HEOS, gas with water | over 90 s | 30–34 s |
+| Small network, PR, dry gas | 0.4 s | 0.4–0.5 s |
+
+**Code changes.**
+
+- **Viscosity.**  `viscosity()` now raises on two-phase states.  If that
+  happened on the first call, HEOS used the rough LGE formula for the rest
+  of the session.  `_viscosity_or_LGE` now uses LGE for that call only.
+  Test: `_test_viscosity_after_two_phase_state`.
+- **Choke search.**  A gas with water has no envelope, so nothing stopped
+  the search from trying 120–145 K, where PR and SRK flashes are slow and
+  can return NaN.  The search now starts at 0.8× the last temperature, not
+  0.5×, and tries slightly warmer if a flash fails.  On 8.1.0, with 6 ppm
+  water, this fixed a PR and SRK crash at 1000 psi and cut a PR choke at
+  300 psi from 41 s to 3 s.  Answers match the old code.
+
+**Workarounds checked on 8.1.0.  All are still needed.**
+
+| Workaround | Why it stays |
+|---|---|
+| Phase hints and the envelope | Without them, four of eight network tests ran 4.5–7× slower (all eight passed) |
+| Tracing the envelope in a child process | HEOS still hung on 4 of 7 test gases, the same 4 as on 8.0.0 |
+| Never asking for a mixture's `T_critical()` | It still fails, after 2.8 s |
+| Our own temperature search in `_T_at_P_along_isentrope` | CoolProp's pressure + entropy flash took up to 70 s on PR |
+| Backup sound-speed calculation in `choked_mass_flux` | A gas with 100 ppm water still uses it |
+| Rejecting P ≤ 0 or T ≤ 0 up front | PR and SRK accept 0 K |
+| `_metastable_gas_inside_envelope` | Unhinted flashes inside the dome still return two-phase |
+
+**Still open.**
+
+- With 100 ppm water, PR and SRK choke flow is slower than on 8.0.0 (PR
+  7 s → 31 s, SRK 6 s → 38 s).  Flashes near the dew point take 0.2–0.5 s.
+  HEOS takes 2–6 s.
+- HEOS flashes fail at scattered temperatures from 172 to 232 K for gases
+  with water, on both versions.
+- The Crane 4-21 gas (50 % hydrogen) has no envelope on 8.1.0.  The HEOS
+  trace stops after 7 points (61 on 8.0.0), and the PR trace is rejected
+  as implausible.  The test still passes, without hints.
+
+### Viscosity choice and GERG-2008 (2026-12-03)
+
+**HEOS spends most of its time on viscosity.**  For a six-part gas, one
+CoolProp viscosity call takes 411 µs and the flash takes 52 µs.  In one
+network solve, viscosity took 13.7 of 16.1 s.  So the network solver now
+uses the LGE formula for hydrocarbon gas mixtures (`lge_is_valid`):
+
+| Small HEOS network | CoolProp viscosity | LGE | Change in flow |
+|---|---|---|---|
+| `example_composition.csv` | 10.5 s | 1.1 s | 0.0003 % |
+| Random gases, dry | 14.5–16.3 s | 1.7–2.0 s | up to 0.003 % |
+| Random gases with water | 32–36 s | 15–17 s | up to 0.002 % |
+
+LGE was 3.7 % low to 5.6 % high against HEOS viscosity for three dry gases
+(50–2000 psi, 285–360 K).  Remembering repeated viscosity calls was not
+added: 45 % repeat an earlier state, but LGE removes most of the cost.
+
+**GERG2008 is now an option** (`eos="GERG2008"`, and in the GUI).  HEOS is
+still the default.
+
+| | HEOS | GERG2008 |
+|---|---|---|
+| Hinted flash and 6 properties | 27–57 µs | 22–41 µs |
+| Failed flashes out of 342, no hints, gas with water | 6–18 | 0 |
+| Slowest of those flashes | 0.5 s | 0.1 s |
+| Small network, dry gas (both with LGE) | 1.1–2.0 s | 1.4–1.7 s |
+| Small network, gas with water (both with LGE) | 15–17 s | 8–9 s |
+| Envelope trace hung, 20 random dry gases | 8 | 9 |
+| Envelope traced, 6 random gases with water | 0 | 0 |
+
+- It matches HEOS within 0.03 % on density, 0.04 % on sound speed and
+  0.12 % on heat capacity (50–2000 psi, 285–360 K).
+- It covers 60–700 K and has no benzene.  It has no viscosity or heat
+  conduction of its own, so LGE and a scratch HEOS state supply them.
+- It spells names in lower case, and HEOS rejects 10 of them.
+  `composition.component_names` fixes that.
+
+**Failed hinted flashes** now raise `RuntimeError`, which callers catch.
+Before, CoolProp's `ValueError` got through and crashed one GERG2008 choke
+calculation.  The liquid hint fails at a few states just below the
+cricondentherm on HEOS and GERG2008.  It never gave a wrong answer, so it
+stays.
 
 40. **[bug] `_build_phase_limits` could block for minutes on CoolProp 8.0.0 ✅ (2026-11-30).**
     - Two separate causes, each found by timing one query per process:

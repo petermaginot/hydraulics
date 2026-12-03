@@ -101,8 +101,17 @@ edge-walk cache hits / misses.
   cached on disk for the next process (see README, `_build_phase_limits`).
 - **"No phase envelope could be traced" warning, and every solve is
   slow.**  Neither tracer could produce an envelope for this composition,
-  so every PT flash runs unhinted (0.2–15 s each near the dew point).
-  Water in the mixture is the usual cause (improvements.md item 40).
+  so every PT flash runs without a phase hint.  On CoolProp 8.1.0 each
+  flash takes about 1 ms for warm gas, 0.2–0.5 s near the dew point, and
+  up to 11 s for very cold gas.  Water in the mixture is the usual cause
+  (improvements.md item 40).
+- **A choke calculation is slow for a gas with water on PR or SRK.**  With
+  100 ppm water it can take 20–40 s, because water starts to condense at
+  the throat.  HEOS takes 2–6 s, so use HEOS for that gas
+  (improvements.md §6).
+- **A HEOS network is slow.**  Look at `solve_stats["viscosity"]`.  If it
+  says `coolprop`, the gas does not suit the fast LGE formula, or someone
+  chose CoolProp's viscosity.  If the gas contains water, try GERG2008.
 
 ### Compressible: "node(s) ... lie inside the two-phase envelope at the solution"
 
@@ -113,7 +122,7 @@ gas root (`_metastable_gas_inside_envelope`), so a solve can converge
 there; this warning is the check that catches it.  Raise the operating
 temperature or pressure margin, or treat that part of the system with a
 multiphase tool.  The envelope is traced on the working backend's own
-EOS where it can be (HEOS, PR or SRK), and on another EOS if that trace
+EOS where it can be (HEOS, GERG2008, PR or SRK), and on another EOS if that trace
 fails, so states within a few percent of the dew curve are judgement
 calls.
 

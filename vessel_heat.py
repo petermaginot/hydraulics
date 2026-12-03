@@ -48,6 +48,7 @@ import math
 import CoolProp.CoolProp as CP
 import ht.conv_free_immersed as _free
 
+import composition
 from compressible_flow import _viscosity_or_LGE
 
 _GRAVITY = 9.80665   # m/s^2
@@ -62,7 +63,7 @@ _HEOS_SCRATCH = {}
 def _conductivity(AS):
     """Thermal conductivity [W/m/K] at AS's current state.
 
-    The PR / SRK backends have no transport properties.  For them the
+    The PR / SRK / GERG2008 backends have no transport properties.  For them the
     conductivity is evaluated on a scratch HEOS state of the same
     composition at the same (P, T).
     """
@@ -76,7 +77,7 @@ def _conductivity(AS):
         except Exception:
             _CONDUCTIVITY_SUPPORTED[key] = False
 
-    names = tuple(AS.fluid_names())
+    names = tuple(composition.component_names(AS))
     heos = _HEOS_SCRATCH.get(names)
     if heos is None:
         heos = CP.AbstractState("HEOS", "&".join(names))

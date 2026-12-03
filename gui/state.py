@@ -53,6 +53,10 @@ class AppState:
     # incompressible flow.
     isothermal: bool = False
 
+    # Viscosity model for the compressible network solver: "auto",
+    # "coolprop" or "LGE" (see Compressible_Network.solve).
+    network_viscosity: str = "auto"
+
     # Which inverse problem the Results screen solves.
     #   "forward" : user supplies flow_rate, solver returns pressure profile.
     #   "inverse" : user supplies P_outlet_Pa, solver returns mass flow rate

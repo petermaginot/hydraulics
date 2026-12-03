@@ -218,7 +218,8 @@ The first stop for the compressible-network workflow, reached from Start before 
 **Left column — composition + EOS + mode:**
 
 - A `QTableWidget` of `(Component, Mole fraction)` rows seeded with Methane = 1.0. `+ Component` / `- Remove` / `Load CSV...` buttons manage the table; per-row combo boxes filter out names already in use so duplicates can't form.
-- EOS dropdown (`HEOS` / `PR`).
+- EOS dropdown (`HEOS` / `PR` / `GERG2008`).
+- Network viscosity dropdown (`Automatic` / `CoolProp` / `LGE`). Passed to `Compressible_Network.solve`. The single-fitting screen ignores it.
 - **Adiabatic / Isothermal** radio buttons. Isothermal is currently disabled (the network solver only supports adiabatic; the radio is shown greyed so the limitation is visible up front).
 
 **Right column — Result display units:**

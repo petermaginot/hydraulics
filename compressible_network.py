@@ -64,6 +64,7 @@ from compressible_flow import (
     _build_phase_limits, _safe_update_PT,
     chain_mdot_for_outlet_P,
     _metastable_gas_inside_envelope, _inside_envelope,
+    lge_is_valid, viscosity_model,
     FlowState, ChokedFlowError,
 )
 
@@ -545,7 +546,7 @@ class Compressible_Network(Network):
     def solve(self, abstract_state, *, P_init=None, T_init=None,
               mdot_init_kgs=None, verbose=False, xtol=1e-8, maxfev=5000,
               progress_callback=None, sparse_jacobian=False,
-              continuation="auto"):
+              continuation="auto", viscosity="auto"):
         """Solve the compressible network.
 
         Args:
@@ -610,6 +611,13 @@ class Compressible_Network(Network):
                              runs the direct solve alone, without the
                              stall exit.  A network without Q_ext specs has
                              nothing to ramp and always solves directly.
+            viscosity      : "auto" (default), "coolprop", or "LGE".
+                             "auto" uses the fast LGE formula when the gas
+                             is a hydrocarbon mixture it suits
+                             (compressible_flow.lge_is_valid), and
+                             CoolProp's viscosity otherwise.  Only matters
+                             for HEOS: the other equations of state have no
+                             viscosity and always use LGE.
 
         Returns:
             dict with keys "P_Pa", "T_K", "mdot_kgs", "Q_ext_mdot_kgs",
@@ -623,8 +631,33 @@ class Compressible_Network(Network):
             "solve_stats" is solver telemetry: {"stages": [{"label",
             "scale", "nfev", "njev", "wall_s", "residual_norm", "status",
             "converged"}, ...], "walk_cache": {"hits", "misses"},
-            "wall_s"}.
+            "wall_s", "viscosity"}, where "viscosity" is the model used
+            ("coolprop" or "LGE").
         """
+        if viscosity not in ("auto", "coolprop", "LGE"):
+            raise ValueError(
+                f"Compressible_Network.solve: viscosity must be 'auto', "
+                f"'coolprop', or 'LGE' (got {viscosity!r})."
+            )
+        if viscosity == "auto":
+            viscosity = "LGE" if lge_is_valid(abstract_state) else "coolprop"
+        if verbose:
+            print(f"Compressible_Network.solve: viscosity model = {viscosity}")
+        with viscosity_model(viscosity):
+            result = self._solve_with_set_viscosity(
+                abstract_state, P_init=P_init, T_init=T_init,
+                mdot_init_kgs=mdot_init_kgs, verbose=verbose, xtol=xtol,
+                maxfev=maxfev, progress_callback=progress_callback,
+                sparse_jacobian=sparse_jacobian, continuation=continuation,
+            )
+        result["solve_stats"]["viscosity"] = viscosity
+        return result
+
+    def _solve_with_set_viscosity(
+            self, abstract_state, *, P_init, T_init, mdot_init_kgs, verbose,
+            xtol, maxfev, progress_callback, sparse_jacobian, continuation):
+        """The body of solve(), run with the viscosity model already chosen.
+        Arguments as for solve()."""
         if continuation not in ("auto", "always", "never"):
             raise ValueError(
                 f"Compressible_Network.solve: continuation must be 'auto', "
@@ -1484,7 +1517,7 @@ class Compressible_Network(Network):
                 f"Compressible_Network.solve: least_squares did not "
                 f"converge to a root (status={sol_obj.status}, residual "
                 f"norm = {residual_norm:.3e}): {sol_obj.message}",
-                stacklevel=2,
+                stacklevel=3,
             )
 
         sol = sol_obj.x
@@ -1538,7 +1571,7 @@ class Compressible_Network(Network):
                         f"{node_names[i]!r} is isolated behind sealed "
                         f"check valve(s); its reported "
                         f"{' and '.join(indet)} is indeterminate.",
-                        stacklevel=2,
+                        stacklevel=3,
                     )
 
         # The iterations allowed metastable gas roots inside the two-phase
@@ -1553,7 +1586,7 @@ class Compressible_Network(Network):
                 f"Compressible_Network.solve: node(s) {two_phase_nodes!r} "
                 f"lie inside the two-phase envelope at the solution; the "
                 f"single-phase results there are not valid.",
-                stacklevel=2,
+                stacklevel=3,
             )
 
         # Recover Q_ext at P-spec nodes from mass balance.
@@ -1671,7 +1704,7 @@ class Compressible_Network(Network):
                 f"Compressible_Network.solve: {len(readout_failures)} edge(s) "
                 f"could not be re-walked at the converged state, so their "
                 f"component_outlet_PT entries are partial -- {detail}",
-                stacklevel=2,
+                stacklevel=3,
             )
 
         solve_stats["wall_s"] = time.perf_counter() - t_solve_start
@@ -2353,8 +2386,9 @@ def _test_inverse_relief_from_junction():
 
     Historically this never converged (LM stalled at residual ~0.69 after
     20+ min).  Root cause was compressible_changing_area_K's Newton step
-    guard letting trial T fall to 0.3*T_in (~95 K), where CoolProp's
-    mixture stability search takes ~15 s per flash and derails the walk.
+    guard letting trial T fall to 0.3*T_in (~95 K), where CoolProp
+    7.2.0's mixture stability search took ~15 s per flash and derailed the
+    walk.
     With the 0.7*T_in floor it converges in ~30 s (see improvements.md
     "Self-test runtime").
     """
@@ -2994,7 +3028,7 @@ def _test_phase_limits_hang_guard():
     time even when CoolProp's HEOS envelope tracer never finishes.
 
     Gas A is a random pipeline gas (CLAUDE.md test ranges) on which the
-    CoolProp 8.0.0 HEOS tracer runs indefinitely.  It must come back within
+    CoolProp 8.0.0 and 8.1.0 HEOS tracers run indefinitely.  It must come back within
     a few seconds with a Peng-Robinson envelope (cricondentherm ~223 K) and
     no mixture critical point.  Gas B carries 150 ppm water, for which no
     tracer gives a usable envelope.  It must come back quickly with
@@ -3063,6 +3097,138 @@ def _test_phase_limits_hang_guard():
     assert lim_B == (None, None, None, None)
     assert len(water_warnings) == 1
     assert backend_srk == "SRK" and abs(lim_srk[0] - lim_A[0]) > 0.3
+
+
+def _test_viscosity_after_two_phase_state():
+    """One two-phase state must not switch a HEOS gas to the LGE viscosity
+    for the rest of the session.  Since CoolProp 8.1.0 viscosity() raises
+    on two-phase states, and _viscosity_or_LGE remembers a first failure."""
+    import CoolProp.CoolProp as CP
+    import composition
+    import compressible_flow as cf
+
+    AS = composition.define_composition(
+        y_Methane=0.9, y_Ethane=0.05, y_Propane=0.03, y_n_Butane=0.02,
+        eos="HEOS",
+    )
+    saved = dict(cf._VISCOSITY_SUPPORTED)
+    try:
+        cf._VISCOSITY_SUPPORTED.clear()
+        AS.update(CP.PT_INPUTS, 3.0e6, 220.0)
+        assert AS.phase() == CP.iphase_twophase
+        mu_2ph = cf._viscosity_or_LGE(AS, AS.T(), AS.rhomass())
+
+        AS.update(CP.PT_INPUTS, 5.0e6, 300.0)
+        mu_gas = cf._viscosity_or_LGE(AS, AS.T(), AS.rhomass())
+    finally:
+        cf._VISCOSITY_SUPPORTED.clear()
+        cf._VISCOSITY_SUPPORTED.update(saved)
+    mu_lge = cf.viscosity_LGE(300.0, AS.molar_mass() * 1000.0, AS.rhomass())
+    print(f"[viscosity-two-phase] two-phase state {mu_2ph:.4g} Pa*s (LGE); "
+          f"gas state {mu_gas:.5g} Pa*s (LGE would give {mu_lge:.5g})")
+    assert mu_2ph > 0.0
+    assert mu_gas == AS.viscosity() and mu_gas != mu_lge
+
+
+def _test_network_viscosity_choice():
+    """Compressible_Network.solve(viscosity=...): "auto" picks LGE for a
+    hydrocarbon mixture and CoolProp's viscosity for anything else, both
+    can be forced, the two answers are close, and the setting does not leak
+    out of the solve."""
+    import CoolProp.CoolProp as CP
+    import composition
+    import compressible_flow as cf
+    from compressible_flow import Line_Segment
+
+    def solve(AS, **kwargs):
+        net = Compressible_Network()
+        net.add_node("in", P=6.0e6, T=300.0)
+        net.add_node("out", P=5.5e6)
+        net.add_edge("pipe", "in", "out", Line_Segment(
+            roughness=ureg.Quantity(0.00015, "ft"),
+            id_val=ureg.Quantity(6.065, "inch"),
+            length=ureg.Quantity(5000.0, "ft"), elevation_change=0.0))
+        result = net.solve(AS, **kwargs)
+        assert result["converged"]
+        assert cf._VISCOSITY_MODEL == "coolprop"
+        return result["mdot_kgs"]["pipe"], result["solve_stats"]["viscosity"]
+
+    gas = dict(y_Methane=0.9, y_Ethane=0.07, y_Propane=0.03)
+    AS = composition.define_composition(**gas)
+    m_auto, used_auto = solve(AS)
+    m_lge, used_lge = solve(AS, viscosity="LGE")
+    m_cp, used_cp = solve(AS, viscosity="coolprop")
+    assert (used_auto, used_lge, used_cp) == ("LGE", "LGE", "coolprop")
+    assert m_auto == m_lge and m_lge != m_cp
+    assert abs(m_lge / m_cp - 1.0) < 2e-3
+
+    air = composition.define_composition(y_Nitrogen=0.79, y_Oxygen=0.21)
+    assert solve(air)[1] == "coolprop"
+    assert solve(CP.AbstractState("HEOS", "Methane"))[1] == "coolprop"
+    try:
+        solve(AS, viscosity="nonsense")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a bad viscosity name was accepted")
+    print(f"[network-viscosity] LGE {m_lge:.5f} kg/s, CoolProp {m_cp:.5f} kg/s "
+          f"({m_lge / m_cp - 1.0:+.3%}); air and pure methane use CoolProp")
+
+
+def _test_failed_hinted_flash():
+    """A phase-hinted flash that CoolProp cannot solve raises RuntimeError,
+    which the solvers catch, not CoolProp's ValueError."""
+    import composition
+    from compressible_flow import _build_phase_limits, _safe_update_PT
+
+    AS = composition.define_composition(
+        y_Methane=0.95, y_Ethane=0.05, eos="GERG2008")
+    limits = _build_phase_limits(AS)
+    assert limits[0] is not None
+    try:
+        _safe_update_PT(AS, 1.0e6, 800.0, *limits)   # GERG2008 stops at 700 K
+    except RuntimeError as exc:
+        assert "phase hint" in str(exc)
+    else:
+        raise AssertionError("a GERG2008 state at 800 K was accepted")
+    _safe_update_PT(AS, 1.0e6, 300.0, *limits)       # AS still usable
+    print("[failed-hinted-flash] GERG2008 at 800 K raises RuntimeError")
+
+
+def _test_gerg2008():
+    """GERG2008 states work end to end: names any backend accepts, an
+    envelope traced on GERG2008, conductivity from the HEOS scratch state,
+    and a network answer close to HEOS's (both with LGE viscosity)."""
+    import composition
+    import compressible_flow as cf
+    import vessel_heat
+    from compressible_flow import Line_Segment
+
+    gas = dict(y_Methane=0.9, y_Ethane=0.05, y_Propane=0.03, y_n_Butane=0.02)
+    mdot = {}
+    for eos in ("HEOS", "GERG2008"):
+        AS = composition.define_composition(**gas, eos=eos)
+        assert composition.component_names(AS) == [
+            "Methane", "Ethane", "n-Propane", "n-Butane"]
+        net = Compressible_Network()
+        net.add_node("in", P=6.0e6, T=300.0)
+        net.add_node("out", P=5.5e6)
+        net.add_edge("pipe", "in", "out", Line_Segment(
+            roughness=ureg.Quantity(0.00015, "ft"),
+            id_val=ureg.Quantity(6.065, "inch"),
+            length=ureg.Quantity(5000.0, "ft"), elevation_change=0.0))
+        result = net.solve(AS, viscosity="LGE")
+        assert result["converged"]
+        mdot[eos] = result["mdot_kgs"]["pipe"]
+        _safe_update_PT(AS, 5.0e6, 300.0, *_build_phase_limits(AS))
+        k = vessel_heat._conductivity(AS)
+        assert 0.03 < k < 0.05
+    assert cf._trace_order(AS) == ("GERG2008", "PR")
+    T_cric = _build_phase_limits(AS)[0]
+    assert abs(T_cric - 260.5) < 1.0
+    assert abs(mdot["GERG2008"] / mdot["HEOS"] - 1.0) < 1e-3
+    print(f"[gerg2008] T_cric = {T_cric:.2f} K; mdot {mdot['GERG2008']:.5f} "
+          f"vs HEOS {mdot['HEOS']:.5f} kg/s; k = {k:.4f} W/m/K")
 
 
 def _test_phase_hint_below_cricondentherm():
@@ -3393,6 +3559,11 @@ if __name__ == "__main__":
     _test_phase_limits_disk_cache()
     _test_dew_table_branches()
     _test_phase_limits_hang_guard()
+    print()
+    _test_viscosity_after_two_phase_state()
+    _test_network_viscosity_choice()
+    _test_failed_hinted_flash()
+    _test_gerg2008()
     print()
     _test_phase_hint_below_cricondentherm()
     print()

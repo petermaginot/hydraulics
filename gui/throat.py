@@ -21,6 +21,7 @@ def _fresh_AS_like(AS):
     (no __reduce__).  We rebuild it from fluid_names + mole fractions.
     """
     from CoolProp.CoolProp import AbstractState
+    from composition import component_names
     backend = AS.backend_name()
     # backend_name() returns e.g. "HelmholtzEOSMixtureBackend"; map common ones.
     if "Helmholtz" in backend:
@@ -29,9 +30,11 @@ def _fresh_AS_like(AS):
         backend_arg = "PR"
     elif "SRK" in backend:
         backend_arg = "SRK"
+    elif "GERG2008" in backend:
+        backend_arg = "GERG2008"
     else:
         backend_arg = "HEOS"
-    AS_new = AbstractState(backend_arg, "&".join(AS.fluid_names()))
+    AS_new = AbstractState(backend_arg, "&".join(component_names(AS)))
     AS_new.set_mole_fractions(list(AS.get_mole_fractions()))
     return AS_new
 

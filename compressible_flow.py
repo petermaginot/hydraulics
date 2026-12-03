@@ -69,8 +69,8 @@ viscosity_LGE(T, mol_wt, density)
     (e.g. Peng-Robinson).
 
 _build_phase_limits(AS)
-    Trace the phase envelope in a child process (HEOS, falling back to
-    Peng-Robinson) and return
+    Trace the phase envelope in a child process (AS's own equation of
+    state, then one fallback) and return
     (T_cricondentherm, P_cricondenbar, T_critical, P_critical).
 
 _safe_update_PT(AS, P, T, ...)
@@ -1805,6 +1805,85 @@ def viscosity_LGE(T, mol_wt, density):
     return mu * 1.0e-3           # cP -> Pa*s
 
 
+# Which viscosity _viscosity_or_LGE returns.  Change it with the
+# viscosity_model() context manager.
+_VISCOSITY_MODEL = "coolprop"
+
+
+@contextlib.contextmanager
+def viscosity_model(model):
+    """Choose the gas viscosity used inside this block:
+
+      "coolprop" : CoolProp's viscosity where the equation of state has one
+                   (HEOS), else the LGE formula.  The default everywhere
+                   except the network solver.
+      "LGE"      : always the Lee-Gonzalez-Eakin formula.  For HEOS mixtures
+                   CoolProp's viscosity takes ~8x longer than the flash
+                   itself (411 vs 52 us for a six-component gas), so LGE
+                   makes a network solve ~8x faster.  Only for hydrocarbon
+                   gases -- see lge_is_valid.
+
+        with viscosity_model("LGE"):
+            segment.dP_dT(fs)
+
+    Not thread-safe (a module-level setting); this package is
+    single-threaded.
+    """
+    global _VISCOSITY_MODEL
+    if model not in ("coolprop", "LGE"):
+        raise ValueError(f"viscosity_model: model must be 'coolprop' or "
+                         f"'LGE' (got {model!r}).")
+    saved = _VISCOSITY_MODEL
+    _VISCOSITY_MODEL = model
+    try:
+        yield
+    finally:
+        _VISCOSITY_MODEL = saved
+
+
+# Gas components that count as hydrocarbons in lge_is_valid.
+_LGE_HYDROCARBONS = frozenset({
+    "Methane", "Ethane", "n-Propane", "n-Butane", "IsoButane", "n-Pentane",
+    "Isopentane", "n-Hexane", "n-Heptane", "n-Octane", "n-Nonane", "n-Decane",
+})
+_LGE_MAX_CO2 = 0.032
+_LGE_MAX_N2 = 0.05
+_LGE_MAX_OTHER = 0.001     # water, H2S, O2, H2, ... together
+_LGE_MAX_MOLAR_MASS = 0.02896546   # kg/mol: specific gravity 1.0
+
+
+def lge_is_valid(AS):
+    """True if AS is a hydrocarbon gas mixture the LGE formula suits.
+
+    Limits:
+      - CO2 <= 3.2 % and specific gravity <= 1.0: Londono, Archer and
+        Blasingame, SPE 75721 (2002), description of the Lee et al.
+        correlation,
+        https://blasingame.engr.tamu.edu/0_TAB_Public/TAB_Publications/SPE_075721_(Londono)_Gas_Density_y_Viscosity.pdf
+      - N2 <= 5 %, everything else <= 0.1 % together: no published limit
+        found.  Chosen from a check against CoolProp 8.1.0's HEOS viscosity
+        (0.2-14 MPa, 280-370 K): LGE is within -3 / +6 % there.  It is off
+        by 10 % at 20 % N2 and by 20-50 % for air.
+    Only the composition is checked.  The same paper gives 100-340 degF and
+    100-8000 psia as the range the formula was fitted over; cooler gas is
+    an extrapolation.
+
+    A pure fluid is never "valid" here: CoolProp's viscosity is fast (~1 us)
+    and better for it.
+    """
+    names = composition.component_names(AS)
+    if len(names) == 1:
+        return False
+    x = dict(zip(names, AS.get_mole_fractions()))
+    other = sum(v for n, v in x.items()
+                if n not in _LGE_HYDROCARBONS
+                and n not in ("CarbonDioxide", "Nitrogen"))
+    return (x.get("CarbonDioxide", 0.0) <= _LGE_MAX_CO2
+            and x.get("Nitrogen", 0.0) <= _LGE_MAX_N2
+            and other <= _LGE_MAX_OTHER
+            and AS.molar_mass() <= _LGE_MAX_MOLAR_MASS)
+
+
 # Whether AS.viscosity() works, keyed on (backend name, fluid names).
 # Filled on first use by _viscosity_or_LGE.
 _VISCOSITY_SUPPORTED = {}
@@ -1812,6 +1891,7 @@ _VISCOSITY_SUPPORTED = {}
 
 def _viscosity_or_LGE(AS, T, rho):
     """CoolProp viscosity if available, else Lee-Gonzalez-Eakin fallback.
+    Always LGE inside `with viscosity_model("LGE")`.
 
     Centralizes the kg/mol -> kg/kmol unit conversion that viscosity_LGE
     requires (CoolProp's molar_mass() returns kg/mol; LGE wants kg/kmol).
@@ -1827,7 +1907,14 @@ def _viscosity_or_LGE(AS, T, rho):
     also return NaN instead of raising at isolated states (seen at ~700
     psia / 46 F for a lean natural gas); that is treated the same way --
     LGE for that call, backend still marked supported.
+
+    Two-phase states always use LGE for that call, without changing what
+    is remembered: since CoolProp 8.1.0 viscosity() raises there, and a
+    first call in such a state would otherwise switch a supported backend
+    to LGE for the rest of the session (improvements.md section 6).
     """
+    if _VISCOSITY_MODEL == "LGE" or AS.phase() == _CP_PHASE_TWOPHASE:
+        return viscosity_LGE(T, AS.molar_mass() * 1000.0, rho)
     key = (AS.backend_name(), tuple(AS.fluid_names()))
     supported = _VISCOSITY_SUPPORTED.get(key)
     if supported is not False:
@@ -1875,8 +1962,8 @@ def _build_phase_limits(AS, verbose=False):
     segment or iterate to solve for flow rate.
 
     How the envelope is traced (improvements.md item 40).  On CoolProp
-    8.0.0 the HEOS tracer either finishes in well under a second or never
-    finishes: about a third of random six-component pipeline gases ran
+    8.0.0 and 8.1.0 the HEOS tracer either finishes in well under a second
+    or never finishes: about a third of random six-component pipeline gases ran
     past 60 s with no end in sight.  A call stuck inside CoolProp's C++ code
     cannot be interrupted in-process, so each trace runs in a child process
     (phase_envelope_worker.py) that is killed when its budget runs out
@@ -1887,6 +1974,7 @@ def _build_phase_limits(AS, verbose=False):
         fails, times out, or gives an implausible envelope.  PR traced every
         dry gas tested and agrees with HEOS to ~1.5 K on the cricondentherm
         and ~1 % on the cricondenbar, well inside _ENVELOPE_MARGIN.
+      - GERG2008 state: GERG2008 (2 s), then Peng-Robinson (10 s).
       - PR or SRK state: its own backend (10 s; ~0.5 s for a six-component
         gas), then HEOS if that fails (PR fails for N2/O2, for example).
         An envelope from another EOS beats none: without one every flash
@@ -1906,8 +1994,9 @@ def _build_phase_limits(AS, verbose=False):
 
     If no envelope can be traced (water in the mixture is the usual cause),
     the four limits are (None, None, None, None) for a mixture and every PT
-    flash runs unhinted, which can take 0.2-15 s per flash near the dew
-    point.  A UserWarning says so, once per composition per process.
+    flash runs unhinted.  On CoolProp 8.1.0 that takes about 1 ms for warm
+    gas, 0.2-0.5 s near the dew point, and up to 11 s for very cold gas.
+    A UserWarning says so, once per composition per process.
 
     Results are memoized on (component names, mole fractions) and persisted
     to disk (see _phase_limits_cache_path), so a fresh process -- a script
@@ -1933,7 +2022,7 @@ def _build_phase_limits(AS, verbose=False):
         _memoize_phase_limits(AS, key, limits, envelope)
         return limits
 
-    names = AS.fluid_names()
+    names = composition.component_names(AS)
     x = [float(v) for v in AS.get_mole_fractions()]
     if verbose:
         msg = "Tracing phase envelope ..."
@@ -1968,7 +2057,8 @@ def _build_phase_limits(AS, verbose=False):
 # counts only the envelope trace, not the child process's ~2 s CoolProp
 # import.  HEOS either finishes in <= 0.2 s or never (item 40), so its
 # budget is short; the cubic tracers are slower but have always finished.
-_TRACE_TIMEOUT_S = {"HEOS": 2.0, "PR": 10.0, "SRK": 10.0}
+# GERG2008 behaves like HEOS (hung on 9 of 20 random dry gases).
+_TRACE_TIMEOUT_S = {"HEOS": 2.0, "GERG2008": 2.0, "PR": 10.0, "SRK": 10.0}
 
 # AbstractState.backend_name() -> CoolProp backend string.
 _BACKEND_CODES = {
@@ -1976,6 +2066,7 @@ _BACKEND_CODES = {
     "HelmholtzEOSMixtureBackend": "HEOS",
     "PengRobinsonBackend": "PR",
     "SRKBackend": "SRK",
+    "GERG2008Backend": "GERG2008",
 }
 
 
@@ -1983,9 +2074,10 @@ def _trace_order(AS):
     """Backends to try, in order, when tracing AS's phase envelope: AS's own
     first, so the hints match the EOS doing the flashes, then one fallback.
     HEOS (and any backend not listed in _BACKEND_CODES) -> ("HEOS", "PR");
-    PR -> ("PR", "HEOS"); SRK -> ("SRK", "HEOS")."""
+    GERG2008 -> ("GERG2008", "PR"); PR -> ("PR", "HEOS");
+    SRK -> ("SRK", "HEOS")."""
     own = _BACKEND_CODES.get(AS.backend_name(), "HEOS")
-    return ("HEOS", "PR") if own == "HEOS" else (own, "HEOS")
+    return (own, "PR") if own in ("HEOS", "GERG2008") else (own, "HEOS")
 
 _ENVELOPE_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "phase_envelope_worker.py")
@@ -2049,8 +2141,9 @@ def _memoize_phase_limits(AS, key, limits, envelope):
         return            # pure fluid: the critical point is enough to hint
     msg = (f"No phase envelope could be traced for {'&'.join(names)}, so "
            f"every PT flash for this gas runs without a phase hint. "
-           f"Calculations will be much slower (0.2-15 s per flash near the "
-           f"dew point) and a state near the dew line may come back two-phase.")
+           f"Calculations will be slower (0.2-0.5 s per flash near the dew "
+           f"point, up to 11 s for very cold gas) and a state near the dew "
+           f"line may come back two-phase.")
     if any(n.lower() == "water" for n in names):
         msg += (" Water in the mixture is the likely cause: CoolProp's "
                 "envelope tracers fail for gases containing water.")
@@ -2069,7 +2162,7 @@ _COOLPROP_VERSION = CP.get_global_param_string("version")
 def _phase_limits_key(AS):
     """Cache key for _build_phase_limits: cache format version, CoolProp
     version, the tracing order for AS's backend (_trace_order: "HEOS>PR",
-    "PR>HEOS" or "SRK>HEOS"), component names, and mole fractions rounded
+    "GERG2008>PR", "PR>HEOS" or "SRK>HEOS"), component names, and mole fractions rounded
     to 1e-12.  The same gas on HEOS and on SRK therefore gets two entries,
     each traced on its own EOS.  A string so it doubles as a JSON key.  Also
     computed by _dew_bounds on every flash below the cricondentherm (a few
@@ -2340,12 +2433,12 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
     cricondentherm can be pathologically slow: a Peng-Robinson mixture
     state near the bubble branch (e.g. 1 MPa / 150 K for a pipeline gas)
     took ~9 s per PT flash, and a network solve whose trial step parked a
-    node there hung for 10+ minutes.  (Measured on CoolProp 7.2.0.  On
-    8.0.0 that flash no longer hangs, but an unhinted HEOS flash near the
-    envelope can still take ~1 s, and an unhinted PR flash inside the dome
-    now returns a two-phase state where 7.2.0 returned a single-phase
-    root -- see improvements.md section 6.)  The hinted flashes give the identical root where the
-    state is genuinely single-phase.  A state inside the envelope (or
+    node there hung for 10+ minutes.  (Measured on CoolProp 7.2.0.  8.0.0
+    and 8.1.0 no longer hang there.  On 8.1.0 the hints still make longer
+    network solves 4.5-7x faster, and an unhinted flash inside the dome
+    returns a two-phase state instead of the gas root -- see
+    improvements.md section 6.)  The hinted flashes give the identical root
+    where the state is genuinely single-phase.  A state inside the envelope (or
     within _ENVELOPE_MARGIN of it) is refused outright with the same
     RuntimeError a failed flash raises -- this module is single-phase only
     -- except during network iterations, which get the metastable gas root
@@ -2362,11 +2455,11 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
     cricondentherm/cricondenbar limits when available.
 
     Non-positive P or T is rejected up front with the same RuntimeError the
-    failed-flash path raises.  CoolProp does eventually reject such a state,
-    but for mixtures its unhinted phase-stability search can take ~15-20 s
-    per call first.  Solver trial states (e.g. the linearized K-loss guess in
-    compressible_changing_area_K near choke) do land there, so without this
-    guard one self-test spent ~270 s of ~300 s inside these doomed flashes.
+    failed-flash path raises.  Solver trial states (e.g. the linearized
+    K-loss guess in compressible_changing_area_K near choke) do land there.
+    CoolProp 8.1.0 rejects most of them quickly (older versions took
+    ~15-20 s), but PR and SRK accept T = 0 K, and a hinted flash raises
+    ValueError where callers expect RuntimeError.
     """
     if not (P > 0.0 and T > 0.0):   # also catches NaN
         raise RuntimeError(
@@ -2408,6 +2501,13 @@ def _safe_update_PT(AS, P, T, T_cricondentherm=None, P_cricondenbar=None,
         AS.specify_phase(phase)
         try:
             AS.update(CP.PT_INPUTS, P, T)
+        except ValueError as exc:
+            # Seen for HEOS and GERG2008: the liquid hint just below the
+            # cricondentherm, and GERG2008 outside 60-700 K.  Callers (e.g.
+            # _T_at_P_along_isentrope's retry) expect RuntimeError.
+            raise RuntimeError(
+                f"CoolProp PT update failed at P={P:.4g} Pa, T={T:.4g} K "
+                f"with phase hint {phase.name}: {exc}") from exc
         finally:
             AS.unspecify_phase()
     else:
@@ -2527,9 +2627,10 @@ def _T_at_P_along_isentrope(
 ):
     """Root-solve T such that s(P, T) == s_target on a CoolProp AbstractState.
 
-    CoolProp's (P, s) input pair is unreliable for HEOS mixtures, so this
-    routes every EOS update through _safe_update_PT (PT_INPUTS + phase
-    hint) and root-solves T externally. AS is left at the solved
+    CoolProp's own (P, s) flash is no substitute: without a phase hint it
+    took up to 70 s on PR (CoolProp 8.1.0).  So this routes every EOS
+    update through _safe_update_PT (PT_INPUTS + phase hint) and root-solves
+    T externally. AS is left at the solved
     (P, T_sol) state on return.
 
     The caller supplies an initial T bracket. For a normal-gas isentrope
@@ -2574,7 +2675,27 @@ def _T_at_P_along_isentrope(
     T_lo = max(T_lo, T_floor)
 
     f_hi = s_residual(T_hi)
-    f_lo = s_residual(T_lo)
+
+    # Cold end of the bracket.  For a gas with water (no envelope, so no
+    # phase hint) CoolProp's flash fails, or returns a NaN entropy, at
+    # scattered temperatures below ~230 K (improvements.md section 6).  If
+    # T_lo lands on one, try again 10 % closer to T_hi.  The usual case
+    # succeeds first time.
+    T_LO_RETRIES = 8
+    for attempt in range(T_LO_RETRIES + 1):
+        try:
+            f_lo = s_residual(T_lo)
+            if math.isfinite(f_lo):
+                break
+            failure = RuntimeError(
+                f"_T_at_P_along_isentrope: CoolProp returned a non-finite "
+                f"entropy at P={P:.4g} Pa, T={T_lo:.4g} K.")
+        except RuntimeError as exc:
+            failure = exc
+        if attempt == T_LO_RETRIES:
+            raise failure
+        T_lo += 0.1 * (T_hi - T_lo)
+
     tries = 0
     T_lo_curr = T_lo
     while f_hi * f_lo > 0 and T_lo_curr > T_floor and tries < 8:
@@ -2736,6 +2857,15 @@ def choked_mass_flux(fs, A_throat, A_outlet=None, n_grid=40):
     P0 = P_in
     T0 = T_in
 
+    # First guess for the cold end of each entropy search, as a fraction of
+    # the seed temperature.  Low enough to bracket the answer in most steps
+    # (T*/T0 = 2/(gamma+1) is 0.83-0.88 for natural gas); if it misses,
+    # _T_at_P_along_isentrope widens it.  A colder start (this was 0.5)
+    # probes ~120-145 K, where gases with water have no phase hint: PR and
+    # SRK flashes there are slow and can return a NaN entropy
+    # (improvements.md section 6).
+    T_LO_FRAC = 0.8
+
     def state_at_P(P, T_seed, T_tol=1e-6):
         """Advance AS to (P, T_on_isentrope), return (h, rho, v, a, T).
 
@@ -2752,7 +2882,7 @@ def choked_mass_flux(fs, A_throat, A_outlet=None, n_grid=40):
         micro-Kelvin roots) while the final brentq polish keeps the tight
         default.
         """
-        T_lo_init = max(0.5 * T_seed, 0.1 * T0)
+        T_lo_init = max(T_LO_FRAC * T_seed, 0.1 * T0)
         T = _T_at_P_along_isentrope(
             AS, P, s0, T_seed, T_lo_init, T0,
             T_cricondentherm, P_cricondenbar, T_critical, P_critical,
@@ -2762,9 +2892,9 @@ def choked_mass_flux(fs, A_throat, A_outlet=None, n_grid=40):
         rho = AS.rhomass()
         v   = math.sqrt(max(0.0, 2.0 * (h0 - h)))
 
-        # Analytic speed of sound. CoolProp issue #1836 returns 0 inside
-        # the two-phase dome on some HEOS backends; fall back to a
-        # finite-difference d(P)/d(rho)|_s via two extra isentropic
+        # Analytic speed of sound.  CoolProp raises on two-phase states,
+        # which a gas with water can still reach here (it has no envelope
+        # to refuse them).  Fall back to a finite-difference d(P)/d(rho)|_s via two extra isentropic
         # T-root-solves at P +/- dP. Restore AS to (P, T) afterward.
         try:
             a = AS.speed_sound()
@@ -2773,17 +2903,17 @@ def choked_mass_flux(fs, A_throat, A_outlet=None, n_grid=40):
         except (ValueError, RuntimeError):
             dP = max(1.0, 1e-4 * P)
             _T_at_P_along_isentrope(
-                AS, P + dP, s0, T, max(0.5 * T, 0.1 * T0), T0,
+                AS, P + dP, s0, T, max(T_LO_FRAC * T, 0.1 * T0), T0,
                 T_cricondentherm, P_cricondenbar, T_critical, P_critical,
             )
             rho_p = AS.rhomass()
             _T_at_P_along_isentrope(
-                AS, P - dP, s0, T, max(0.5 * T, 0.1 * T0), T0,
+                AS, P - dP, s0, T, max(T_LO_FRAC * T, 0.1 * T0), T0,
                 T_cricondentherm, P_cricondenbar, T_critical, P_critical,
             )
             rho_m = AS.rhomass()
             _T_at_P_along_isentrope(
-                AS, P, s0, T, max(0.5 * T, 0.1 * T0), T0,
+                AS, P, s0, T, max(T_LO_FRAC * T, 0.1 * T0), T0,
                 T_cricondentherm, P_cricondenbar, T_critical, P_critical,
             )
             a = math.sqrt(2.0 * dP / max(rho_p - rho_m, 1e-30))
@@ -3425,7 +3555,8 @@ def compressible_changing_area_K(fs, A_out, K=0.0, e_loss=None,
     # the sonic state, T* = T0*2/(gamma+1) >= 0.75*T_in for gamma <= 5/3
     # (ideal gas), so 0.7*T_in never clips a physical root.  The old 0.3*T_in
     # let Newton probe cryogenic states (~95 K for a 317 K gas) where
-    # CoolProp's mixture stability search takes ~15 s per flash.  If a
+    # CoolProp 7.2.0's mixture stability search took ~15 s per flash, and
+    # where 8.1.0 is still slow for PR / SRK gases with water.  If a
     # real-gas root ever did sit below the floor, Newton would just fail to
     # converge and the unbounded hybr fallback below takes over.
     T_floor = 0.7 * T_in

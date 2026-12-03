@@ -15,6 +15,20 @@ KNOWN_COMPONENTS = [
 ]
 
 
+# CoolProp's own spelling of every fluid name, keyed by lower case.
+_COOLPROP_NAMES = {name.lower(): name for name in CP.FluidsList()}
+_COOLPROP_NAMES["propane"] = "n-Propane"   # GERG2008's spelling
+
+
+def component_names(AS):
+    """AS's component names in CoolProp's own spelling (e.g. 'n-Butane').
+
+    AS.fluid_names() spells them differently per backend: GERG2008 gives
+    'n-butane' and PR / SRK give 'N-BUTANE', and HEOS rejects several of
+    those.  Use this when passing names to a different backend."""
+    return [_COOLPROP_NAMES.get(n.lower(), n) for n in AS.fluid_names()]
+
+
 def define_combination(
     AS_gas    = None,
     AS_oil    = None,
@@ -91,7 +105,7 @@ def define_combination(
     # contribution[name] = sum over streams of (stream_mole_fraction * stream_rate)
     contribution = {}
     for AS, rate in streams:
-        names     = AS.fluid_names()          # list of str, e.g. ['Methane', 'n-Butane']
+        names     = component_names(AS)       # list of str, e.g. ['Methane', 'n-Butane']
         fractions = AS.get_mole_fractions()   # list of float, same length
 
         for name, frac in zip(names, fractions):

@@ -76,10 +76,28 @@ class CompressibleCompositionScreen(QWidget):
 
         # ---- EOS + calculation mode ----
         self.eos_combo = QComboBox()
-        self.eos_combo.addItems(["HEOS", "PR"])
+        self.eos_combo.addItems(["HEOS", "PR", "GERG2008"])
+        self.eos_combo.setToolTip(
+            "HEOS: most accurate, slowest.\n"
+            "PR: fastest.\n"
+            "GERG2008: good for natural gas containing water. "
+            "60-700 K only; no benzene."
+        )
+
+        # Network solver only: the single-fitting screen keeps CoolProp's.
+        self.viscosity_combo = QComboBox()
+        self.viscosity_combo.addItem("Automatic", "auto")
+        self.viscosity_combo.addItem("CoolProp", "coolprop")
+        self.viscosity_combo.addItem("LGE (hydrocarbon gas only)", "LGE")
+        self.viscosity_combo.setToolTip(
+            "Automatic: the fast LGE formula for hydrocarbon gas, "
+            "CoolProp's viscosity otherwise.\n"
+            "Only affects HEOS: PR and GERG2008 always use LGE."
+        )
 
         eos_form = QFormLayout()
         eos_form.addRow("Equation of state:", self.eos_combo)
+        eos_form.addRow("Network viscosity:", self.viscosity_combo)
 
         self.rb_adiabatic  = QRadioButton("Adiabatic (energy balance)")
         self.rb_isothermal = QRadioButton("Isothermal (constant T)")
@@ -262,6 +280,7 @@ class CompressibleCompositionScreen(QWidget):
             return
         self.state.fluid      = AS
         self.state.isothermal = self.rb_isothermal.isChecked()
+        self.state.network_viscosity = self.viscosity_combo.currentData()
         # Per-node P, T, mdot are set on the network screen; clear any
         # stale values stashed by an earlier point-to-point compressible
         # run so a later screen can't be tripped up by them.

@@ -186,7 +186,13 @@ class FluidScreen(QWidget):
         comp_btns.addStretch()
 
         self.eos_combo = QComboBox()
-        self.eos_combo.addItems(["HEOS", "PR"])
+        self.eos_combo.addItems(["HEOS", "PR", "GERG2008"])
+        self.eos_combo.setToolTip(
+            "HEOS: most accurate, slowest.\n"
+            "PR: fastest.\n"
+            "GERG2008: good for natural gas containing water. "
+            "60-700 K only; no benzene."
+        )
 
         self.c_pressure = _LabeledField("1000", U.PRESSURE,    "psi")
         self.c_temp     = _LabeledField("80",   U.TEMPERATURE, "degF")

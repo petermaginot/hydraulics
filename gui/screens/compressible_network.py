@@ -198,7 +198,8 @@ class CompressibleNetworkScreen(NetworkScreen):
         QApplication.processEvents()
         self._solve_t0           = time.monotonic()
         self._solve_last_update  = 0.0
-        return net.solve(fluid, progress_callback=self._on_solve_progress)
+        return net.solve(fluid, progress_callback=self._on_solve_progress,
+                         viscosity=self.state.network_viscosity)
 
     def _on_solve_progress(self, nfev, residual_norm):
         now = time.monotonic()
@@ -628,14 +629,15 @@ class CompressibleNetworkScreen(NetworkScreen):
 
     def _density_and_viscosity_at(self, P_Pa, T_K):
         """Snapshot (density, viscosity) at (P, T) without leaving AS
-        perturbed.  Viscosity falls back to Lee-Gonzalez-Eakin for EOS
-        backends that don't supply it (as the solver does)."""
+        perturbed.  Uses the same viscosity model as the last solve."""
         AS = self.state.fluid
+        model = self._last_result["solve_stats"]["viscosity"]
         P_save, T_save = AS.p(), AS.T()
         try:
             AS.update(CP.PT_INPUTS, P_Pa, T_K)
             rho = AS.rhomass()
-            mu  = compressible_flow._viscosity_or_LGE(AS, T_K, rho)
+            with compressible_flow.viscosity_model(model):
+                mu = compressible_flow._viscosity_or_LGE(AS, T_K, rho)
             return rho, mu
         finally:
             AS.update(CP.PT_INPUTS, P_save, T_save)

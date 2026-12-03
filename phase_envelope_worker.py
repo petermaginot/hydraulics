@@ -1,7 +1,7 @@
 """Child-process worker for compressible_flow._trace_envelope_isolated.
 
 Traces one CoolProp phase envelope in a separate process, so the parent can
-kill it if CoolProp never returns.  On CoolProp 8.0.0 the HEOS tracer runs
+kill it if CoolProp never returns.  On CoolProp 8.0.0 and 8.1.0 the HEOS tracer runs
 indefinitely for some ordinary pipeline gases (improvements.md item 40), and
 a call stuck inside CoolProp's C++ code cannot be interrupted from Python in
 the same process.
